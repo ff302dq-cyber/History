@@ -1,0 +1,10 @@
+name: astrbot_plugin_kp
+display_name: kp 看盘问答
+short_desc: 私聊消息以 kp 开头时切到独立的看盘问答助手，单独模型、可联网搜索、独立对话历史，回复用合并转发。
+desc: 白名单 QQ 在私聊里发 kp 开头的消息，就交给单独配置的模型回答，系统提示词完全替代人设卡，能联网搜索，有自己的多轮对话历史。不带 kp 的消息、群聊消息、非白名单的消息完全不受影响。
+version: "1.0"
+author: 菌菌
+repo: "https://github.com/ff302dq-cyber/History"
+astrbot_version: ">=4.27.3"
+support_platforms:
+  - aiocqhttp

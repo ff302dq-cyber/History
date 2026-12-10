@@ -1,0 +1,225 @@
+from __future__ import annotations
+
+import asyncio
+import re
+from datetime import datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+from astrbot.api import AstrBotConfig, logger
+from astrbot.api.event import AstrMessageEvent, filter
+from astrbot.api.star import Context, Star, StarTools, register
+
+from .core.forward import bot_nickname, send_forward, send_text
+from .core.history import HistoryStore
+from .core.llm import KpError, run_chat
+from .core.render import to_nodes
+from .core.search import WebSearcher
+
+PLUGIN_NAME = "astrbot_plugin_kp"
+VERSION = "1.0"
+SHANGHAI = ZoneInfo("Asia/Shanghai")
+# 比消息合并插件（200000）等所有已知插件都高，保证最先拿到 kp 消息
+KP_PRIORITY = 1_000_000_000
+KP_RE = re.compile(r"^\s*kp(.*)$", re.I | re.S)
+WEEKDAYS = "一二三四五六日"
+
+
+class KpTrigger(filter.CustomFilter):
+    """只有“私聊 + 白名单 + kp 开头”才放行。
+
+    其他消息这个处理器根本不会被激活：不拦截、不唤醒、不改动任何东西，消息照原流程走。
+    """
+
+    plugin: "KpPlugin | None" = None
+
+    def filter(self, event: AstrMessageEvent, cfg) -> bool:  # noqa: ARG002
+        plugin = KpTrigger.plugin
+        if plugin is None:
+            return False
+        try:
+            return plugin.parse(event) is not None
+        except Exception:  # noqa: BLE001
+            return False
+
+
+@register(
+    PLUGIN_NAME,
+    "菌菌",
+    "私聊 kp 开头的消息交给单独模型的看盘问答助手，可联网搜索，回复用合并转发",
+    VERSION,
+    "https://github.com/ff302dq-cyber/History",
+)
+class KpPlugin(Star):
+    def __init__(self, context: Context, config: AstrBotConfig):
+        super().__init__(context)
+        self.config = config
+        self.history: HistoryStore | None = None
+        self._locks: dict[str, asyncio.Lock] = {}
+        self._nick_cache: dict[str, str] = {}
+        KpTrigger.plugin = self
+
+    async def initialize(self):
+        try:
+            data_dir = Path(StarTools.get_data_dir(PLUGIN_NAME))
+        except Exception:  # noqa: BLE001
+            from astrbot.core.utils.astrbot_path import get_astrbot_plugin_data_path
+
+            data_dir = Path(get_astrbot_plugin_data_path()) / PLUGIN_NAME
+        self.history = HistoryStore(data_dir / "history")
+        logger.info(f"[kp] 已加载，白名单 {len(self._whitelist())} 个，历史目录 {data_dir / 'history'}")
+
+    async def terminate(self):
+        if KpTrigger.plugin is self:
+            KpTrigger.plugin = None
+
+    # ---------- 配置 ----------
+    def _whitelist(self) -> set[str]:
+        raw = self.config.get("whitelist", ["2913391415"])
+        if isinstance(raw, str):
+            raw = re.split(r"[\s,，]+", raw)
+        return {str(x).strip() for x in (raw or []) if str(x).strip()}
+
+    def _int(self, key: str, default: int) -> int:
+        try:
+            return int(self.config.get(key, default))
+        except (TypeError, ValueError):
+            return default
+
+    # ---------- 触发 ----------
+    def parse(self, event: AstrMessageEvent) -> str | None:
+        """命中时返回 kp 后面的内容（可能为空字符串），没命中返回 None"""
+        if event.get_group_id() or not event.is_private_chat():
+            return None
+        if str(event.get_sender_id()) not in self._whitelist():
+            return None
+        m = KP_RE.match(str(event.message_str or ""))
+        return m.group(1).strip() if m else None
+
+    @filter.custom_filter(KpTrigger, False, priority=KP_PRIORITY)
+    async def on_kp(self, event: AstrMessageEvent):
+        """kp 专线：私聊白名单里 kp 开头的消息"""
+        # 先把事件停住：原人设、默认 LLM 流程、合并/计费/记忆插件和发送后钩子都不会再碰这条消息
+        event.stop_event()
+        event.should_call_llm(True)  # 这个接口传 True 才是“禁止默认 LLM 请求”
+
+        question = self.parse(event)
+        if question is None:
+            return
+        uid = str(event.get_sender_id())
+
+        if question == "清空":
+            self.history.clear(uid)
+            await self._say(event, "kp 对话历史已清空。")
+            return
+
+        lock = self._locks.setdefault(uid, asyncio.Lock())
+        async with lock:
+            await self._answer(event, uid, question)
+
+    # ---------- 回答 ----------
+    async def _answer(self, event: AstrMessageEvent, uid: str, question: str) -> None:
+        try:
+            image_urls = await self._collect_images(event)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[kp] 读取图片失败：{type(exc).__name__}: {exc}")
+            await self._say(event, f"kp 出错了：图片没读出来（{type(exc).__name__}）")
+            return
+        if not question and not image_urls:
+            await self._say(event, "kp 后面跟上要问的内容。")
+            return
+
+        pid = str(self.config.get("provider_id", "") or "").strip()
+        provider = self.context.get_provider_by_id(pid) if pid else None
+        if provider is None or not hasattr(provider, "text_chat"):
+            await self._say(event, "kp 出错了：插件配置里还没选 kp 专用模型，或者选的模型不存在。")
+            return
+
+        searcher = None
+        if bool(self.config.get("search_enabled", True)):
+            searcher = WebSearcher(self.context, str(self.config.get("tavily_key", "") or ""))
+            if not searcher.source(event):
+                logger.warning("[kp] 联网搜索已开启，但插件没填 Tavily key，AstrBot 自带网页搜索也没配 key，本次不提供搜索")
+                searcher = None
+
+        rounds = self._int("history_rounds", 20)
+        contexts = HistoryStore.to_contexts(self.history.load(uid), rounds)
+        timeout = max(self._int("timeout", 300), 10)
+        try:
+            answer = await asyncio.wait_for(
+                run_chat(
+                    provider=provider,
+                    event=event,
+                    system_prompt=self._system_prompt(),
+                    contexts=contexts,
+                    question=question,
+                    image_urls=image_urls,
+                    searcher=searcher,
+                    max_tool_rounds=self._int("max_tool_rounds", 5),
+                ),
+                timeout=timeout,
+            )
+        except asyncio.TimeoutError:
+            await self._say(event, f"kp 超时了：{timeout} 秒内没等到回答。")
+            return
+        except KpError as exc:
+            await self._say(event, f"kp 出错了：{exc}")
+            return
+        except Exception as exc:  # noqa: BLE001
+            logger.error(f"[kp] 模型调用失败：{type(exc).__name__}: {exc}", exc_info=True)
+            await self._say(event, f"kp 出错了：{type(exc).__name__}: {str(exc)[:200]}")
+            return
+
+        record = question
+        if image_urls:
+            record = f"{question}\n[图片 {len(image_urls)} 张]".strip()
+        self.history.append(uid, record, answer, rounds)
+
+        nodes = to_nodes(answer, self._int("node_max_chars", 3000))
+        if not nodes:
+            await self._say(event, "kp 出错了：模型的回答整理后是空的。")
+            return
+        name = await self._node_name(event)
+        try:
+            await send_forward(event, nodes, name)
+        except Exception as exc:  # noqa: BLE001
+            logger.error(f"[kp] 合并转发发送失败：{type(exc).__name__}: {exc}")
+            await self._say(event, f"kp 出错了：回答已生成，但合并转发没发出去（{str(exc)[:150]}）")
+
+    def _system_prompt(self) -> str:
+        prompt = str(self.config.get("system_prompt", "") or "").strip()
+        if not bool(self.config.get("append_date", True)):
+            return prompt
+        now = datetime.now(SHANGHAI)
+        line = f"当前日期：{now.year}年{now.month}月{now.day}日 星期{WEEKDAYS[now.weekday()]}（北京时间）"
+        return f"{prompt}\n\n{line}" if prompt else line
+
+    async def _collect_images(self, event: AstrMessageEvent) -> list[str]:
+        """消息里的图片，加上引用消息里的图片"""
+        import astrbot.api.message_components as Comp
+
+        images = []
+        for comp in event.get_messages():
+            if isinstance(comp, Comp.Image):
+                images.append(comp)
+            elif isinstance(comp, Comp.Reply) and getattr(comp, "chain", None):
+                images.extend(c for c in comp.chain if isinstance(c, Comp.Image))
+        paths = []
+        for img in images:
+            paths.append(await img.convert_to_file_path())
+        return paths
+
+    async def _node_name(self, event: AstrMessageEvent) -> str:
+        name = str(self.config.get("node_name", "") or "").strip()
+        if name:
+            return name
+        self_id = str(event.get_self_id() or "")
+        if self_id not in self._nick_cache or not self._nick_cache[self_id]:
+            self._nick_cache[self_id] = await bot_nickname(event)
+        return self._nick_cache[self_id] or self_id or "kp"
+
+    async def _say(self, event: AstrMessageEvent, text: str) -> None:
+        try:
+            await send_text(event, text)
+        except Exception as exc:  # noqa: BLE001
+            logger.error(f"[kp] 私聊消息发送失败：{type(exc).__name__}: {exc}")

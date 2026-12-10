@@ -1,0 +1,69 @@
+{
+  "whitelist": {
+    "description": "白名单 QQ 号",
+    "type": "list",
+    "hint": "只有这些 QQ 号在私聊里发 kp 才会触发；其他人发 kp 插件当没看见，消息照常走原人设",
+    "default": ["2913391415"]
+  },
+  "provider_id": {
+    "description": "kp 专用模型",
+    "type": "string",
+    "hint": "和 bot 平时聊天用的模型分开选。没选的话 kp 会回一句提醒，不会退回到聊天模型",
+    "default": "",
+    "_special": "select_provider"
+  },
+  "system_prompt": {
+    "description": "系统提示词",
+    "type": "text",
+    "hint": "完全替代人设卡，原样发给模型，插件不会往里加别的指令",
+    "default": ""
+  },
+  "append_date": {
+    "description": "在提示词末尾附上当前日期",
+    "type": "bool",
+    "hint": "开着时会在提示词最后自动加一行今天的日期（北京时间），看流年用",
+    "default": true
+  },
+  "timeout": {
+    "description": "超时（秒）",
+    "type": "int",
+    "hint": "从发出问题到拿到最终回答的总时长，包括模型思考和所有搜索",
+    "default": 300
+  },
+  "history_rounds": {
+    "description": "保留最近多少轮对话",
+    "type": "int",
+    "hint": "kp 专线自己的历史，一问一答算一轮，存在插件数据目录里，重启不丢；填 0 就是每次都不带历史",
+    "default": 20
+  },
+  "search_enabled": {
+    "description": "联网搜索",
+    "type": "bool",
+    "hint": "开着时给模型一个网页搜索工具，搜不搜由模型自己决定",
+    "default": true
+  },
+  "tavily_key": {
+    "description": "Tavily API Key",
+    "type": "string",
+    "hint": "填了就用这个 key 走 Tavily 搜索；留空则复用 AstrBot 自带网页搜索里配好的搜索服务和 key（配置文件里的网页搜索提供商和对应 key，聊天那边的网页搜索开关关着也能用）",
+    "default": ""
+  },
+  "max_tool_rounds": {
+    "description": "搜索轮数上限",
+    "type": "int",
+    "hint": "一次回答里模型最多能调用几轮搜索，用完后模型要直接给出回答",
+    "default": 5
+  },
+  "node_name": {
+    "description": "合并转发节点显示名",
+    "type": "string",
+    "hint": "留空用 bot 自己的 QQ 昵称",
+    "default": ""
+  },
+  "node_max_chars": {
+    "description": "单个转发节点的字数上限",
+    "type": "int",
+    "hint": "某一节超过这个字数，就按段落拆成多个节点",
+    "default": 3000
+  }
+}
