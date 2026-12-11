@@ -11,7 +11,7 @@ from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.star import Context, Star, StarTools, register
 
 from .core.charting import ChartError
-from .core.facts import chart_facts
+from .core.facts import DEFAULT_FACT_PROMPT, chart_facts
 from .core.forward import bot_nickname, send_forward, send_text
 from .core.history import HistoryStore
 from .core.llm import KpError, run_chat
@@ -19,7 +19,7 @@ from .core.render import to_nodes
 from .core.search import WebSearcher
 
 PLUGIN_NAME = "astrbot_plugin_kp"
-VERSION = "1.1"
+VERSION = "1.2"
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 # 比消息合并插件（200000）等所有已知插件都高，保证最先拿到 kp 消息
 KP_PRIORITY = 1_000_000_000
@@ -137,7 +137,8 @@ class KpPlugin(Star):
             school = school if school in ("盲派", "子平") else "盲派"
             now = datetime.now(SHANGHAI)
             try:
-                facts = await chart_facts(question, school, now.year, now.month)
+                fact_prompt = str(self.config.get("fact_prompt", DEFAULT_FACT_PROMPT) or "")
+                facts = await chart_facts(question, school, now.year, now.month, fact_prompt)
             except ChartError as exc:
                 await self._say(event, f"kp 没排出这张盘：{exc}")
                 return

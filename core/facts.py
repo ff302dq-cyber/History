@@ -16,6 +16,8 @@ FACT_NOTE = (
     "起运岁数、大运起止年份、流年干支都以它为准，不用自己重算。十二长生以末尾那张速查表为准。"
 )
 
+DEFAULT_FACT_PROMPT = "旬空大部分时候不用论。只有问到流年大运、应期，或者这次看得比较细的时候，才把旬空考虑进去；要写的话放在分析的最后单独一小段，不穿插在前面的分析里。事实包里列出的旬空也照这条处理。"
+
 
 @dataclass
 class ChartFacts:
@@ -31,7 +33,8 @@ def _chart_lines(bundle) -> list[str]:
     return lines
 
 
-async def chart_facts(text: str, school: str, now_year: int, now_month: int) -> ChartFacts | None:
+async def chart_facts(text: str, school: str, now_year: int, now_month: int,
+                      fact_prompt: str = "") -> ChartFacts | None:
     req = parse_request(text)
     if req.error == "need_input":
         return None
@@ -41,8 +44,9 @@ async def chart_facts(text: str, school: str, now_year: int, now_month: int) -> 
     if req.error:
         raise ChartError(req.error)
     bundle = await build_bundle(req, school, now_year, now_month)
+    note = f"{FACT_NOTE}\n{fact_prompt.strip()}" if fact_prompt.strip() else FACT_NOTE
     block = (
         "【这张盘】\n" + "\n".join(_chart_lines(bundle))
-        + f"\n\n【事实包（{school}）】\n{FACT_NOTE}\n\n{bundle.facts}"
+        + f"\n\n【事实包（{school}）】\n{note}\n\n{bundle.facts}"
     )
     return ChartFacts(block=block, zi_note=bundle.zi_note)
