@@ -10,6 +10,8 @@ from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.star import Context, Star, StarTools, register
 
+from .core.charting import ChartError
+from .core.facts import chart_facts
 from .core.forward import bot_nickname, send_forward, send_text
 from .core.history import HistoryStore
 from .core.llm import KpError, run_chat
@@ -17,7 +19,7 @@ from .core.render import to_nodes
 from .core.search import WebSearcher
 
 PLUGIN_NAME = "astrbot_plugin_kp"
-VERSION = "1.0"
+VERSION = "1.1"
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 # 比消息合并插件（200000）等所有已知插件都高，保证最先拿到 kp 消息
 KP_PRIORITY = 1_000_000_000
@@ -46,7 +48,7 @@ class KpTrigger(filter.CustomFilter):
 @register(
     PLUGIN_NAME,
     "菌菌",
-    "私聊 kp 开头的消息交给单独模型的看盘问答助手，可联网搜索，回复用合并转发",
+    "私聊 kp 开头的消息交给单独模型的看盘问答助手，带盘时自动附事实包，可联网搜索，回复用合并转发",
     VERSION,
     "https://github.com/ff302dq-cyber/History",
 )
@@ -129,6 +131,23 @@ class KpPlugin(Star):
             await self._say(event, "kp 后面跟上要问的内容。")
             return
 
+        facts = None
+        if question and bool(self.config.get("facts_enabled", True)):
+            school = str(self.config.get("facts_school", "盲派") or "盲派")
+            school = school if school in ("盲派", "子平") else "盲派"
+            now = datetime.now(SHANGHAI)
+            try:
+                facts = await chart_facts(question, school, now.year, now.month)
+            except ChartError as exc:
+                await self._say(event, f"kp 没排出这张盘：{exc}")
+                return
+            except Exception as exc:  # noqa: BLE001
+                logger.error(f"[kp] 事实包计算失败：{type(exc).__name__}: {exc}", exc_info=True)
+                await self._say(event, f"kp 出错了：事实包没算出来（{type(exc).__name__}）")
+                return
+        # 事实包附在这一问后面，连同问题一起记进历史，后面追问时模型还看得到
+        full_question = f"{question}\n\n{facts.block}" if facts else question
+
         pid = str(self.config.get("provider_id", "") or "").strip()
         provider = self.context.get_provider_by_id(pid) if pid else None
         if provider is None or not hasattr(provider, "text_chat"):
@@ -152,7 +171,7 @@ class KpPlugin(Star):
                     event=event,
                     system_prompt=self._system_prompt(),
                     contexts=contexts,
-                    question=question,
+                    question=full_question,
                     image_urls=image_urls,
                     searcher=searcher,
                     max_tool_rounds=self._int("max_tool_rounds", 5),
@@ -170,12 +189,14 @@ class KpPlugin(Star):
             await self._say(event, f"kp 出错了：{type(exc).__name__}: {str(exc)[:200]}")
             return
 
-        record = question
+        record = full_question
         if image_urls:
-            record = f"{question}\n[图片 {len(image_urls)} 张]".strip()
+            record = f"{full_question}\n[图片 {len(image_urls)} 张]".strip()
         self.history.append(uid, record, answer, rounds)
 
         nodes = to_nodes(answer, self._int("node_max_chars", 3000))
+        if nodes and facts and facts.zi_note:
+            nodes.insert(0, "提醒：" + facts.zi_note)
         if not nodes:
             await self._say(event, "kp 出错了：模型的回答整理后是空的。")
             return
