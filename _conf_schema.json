@@ -57,7 +57,7 @@
   "history_rounds": {
     "description": "保留最近多少轮对话",
     "type": "int",
-    "hint": "kp 专线自己的历史，一问一答算一轮，存在插件数据目录里，重启不丢；填 0 就是每次都不带历史",
+    "hint": "kp 专线自己的历史，一问一答算一轮，存在插件数据目录里，重启不丢；私聊发 kpclear（或 kp 清空）清掉；填 0 就是每次都不带历史",
     "default": 20
   },
   "search_enabled": {

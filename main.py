@@ -19,12 +19,14 @@ from .core.render import to_nodes
 from .core.search import WebSearcher
 
 PLUGIN_NAME = "astrbot_plugin_kp"
-VERSION = "1.2"
+VERSION = "1.3"
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 # 比消息合并插件（200000）等所有已知插件都高，保证最先拿到 kp 消息
 KP_PRIORITY = 1_000_000_000
 KP_RE = re.compile(r"^\s*kp(.*)$", re.I | re.S)
 WEEKDAYS = "一二三四五六日"
+# kpclear（kp clear 也行，不分大小写）和 kp 清空 都是清掉 kp 的历史对话
+CLEAR_WORDS = {"clear", "清空"}
 
 
 class KpTrigger(filter.CustomFilter):
@@ -110,7 +112,7 @@ class KpPlugin(Star):
             return
         uid = str(event.get_sender_id())
 
-        if question == "清空":
+        if question.lower() in CLEAR_WORDS:
             self.history.clear(uid)
             await self._say(event, "kp 对话历史已清空。")
             return
