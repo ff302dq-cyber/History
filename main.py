@@ -19,12 +19,13 @@ from .core.render import to_nodes
 from .core.search import WebSearcher
 
 PLUGIN_NAME = "astrbot_plugin_kp"
-VERSION = "1.4"
+VERSION = "1.5"
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 # 比消息合并插件（200000）等所有已知插件都高，保证最先拿到 kp 消息
 KP_PRIORITY = 1_000_000_000
 KP_RE = re.compile(r"^\s*kp(.*)$", re.I | re.S)
 WEEKDAYS = "一二三四五六日"
+DEFAULT_QUXIANG_PROMPT = "取象要从盘里推出来，再落到现实里。\n- 职业分开想三件事：做的是哪个领域，用什么方式做（上班、合伙、开店、接单、做自媒体等），面对的是谁。三件事各自从盘里找依据，可以自由组合，比如同样是体育，可以在学校教，可以开馆，也可以做内容。\n- 不要默认盘主在单位上班。官杀不只是领导，印不只是编制，财不只是工资，落象时回到干支本身的五行物象去想。\n- 职业之外，感情、家庭、居所、身体、钱怎么来怎么去，也都可以取象，用户问到哪块就往哪块落。\n- 落到常见的、普通人对得上号的行业和做法上。冷门新奇的职业名，只有盘里证据很具体或者用户自己提到时才说；拿不准时说清领域和做事方式就够了，不要编具体岗位名。\n- 拿不准某个行业现在的真实情况（怎么赚钱、门槛高不高、在扩张还是收缩），可以联网搜一下再说。搜索只用来核实现状，别拿它去找稀奇职业。"
 # kpclear（kp clear 也行，不分大小写）和 kp 清空 都是清掉 kp 的历史对话
 CLEAR_WORDS = {"clear", "清空"}
 
@@ -212,6 +213,9 @@ class KpPlugin(Star):
 
     def _system_prompt(self) -> str:
         prompt = str(self.config.get("system_prompt", "") or "").strip()
+        quxiang = str(self.config.get("quxiang_prompt", DEFAULT_QUXIANG_PROMPT) or "").strip()
+        if quxiang:
+            prompt = f"{prompt}\n\n【取象】\n{quxiang}" if prompt else f"【取象】\n{quxiang}"
         if not bool(self.config.get("append_date", True)):
             return prompt
         now = datetime.now(SHANGHAI)
