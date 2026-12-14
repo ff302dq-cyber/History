@@ -19,7 +19,7 @@ from .core.render import to_nodes
 from .core.search import WebSearcher
 
 PLUGIN_NAME = "astrbot_plugin_kp"
-VERSION = "1.3"
+VERSION = "1.4"
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 # 比消息合并插件（200000）等所有已知插件都高，保证最先拿到 kp 消息
 KP_PRIORITY = 1_000_000_000

@@ -69,6 +69,7 @@ def reverse(pillars: list[str], gender: str, now: int, only_year: int | None):
                         "qiyun": dy[0].start_age,
                         "qiyun_text": f"{info.years}年{info.months}个月{info.days}天",
                         "direction": info.direction,
+                        "starts": [x.start_date.isoformat() for x in dy if x.start_date],
                     })
                 d += timedelta(days=60)
             else:

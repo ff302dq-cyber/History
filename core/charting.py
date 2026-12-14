@@ -14,7 +14,8 @@ from pathlib import Path
 from .parse import BRANCHES, STEMS, ChartRequest, find_clock_time, question_years
 
 SCRIPTS = Path(__file__).resolve().parent.parent / "scripts"
-FACT_SCRIPT = {"盲派": "paipan_facts.py", "子平": "ziping_facts.py"}
+# 盲派用精简事实包（只有十神、藏干、旬空、大运流年和交运时间），子平用完整的
+FACT_SCRIPT = {"盲派": "mangpai_lite.py", "子平": "ziping_facts.py"}
 
 
 class ChartError(Exception):
@@ -37,6 +38,8 @@ class ChartBundle:
     birth_place: str = ""                                    # 出生城市
     clock_time: str = ""                                     # 钟表时间
     birth_date: str = ""                                     # 公历日期（给出了或反推出来的）
+    qiyun_text: str = ""                                     # 起运的年月日写法，如 6年5个月12天
+    dayun_starts: list[str] = field(default_factory=list)    # 每步大运的交运日期（有准确出生时刻时才有）
     zi_note: str = ""                                        # 子时附近的那一句提醒，只给用户看，不告诉模型
 
 
@@ -57,6 +60,25 @@ async def _run(args: list[str], timeout: float = 40.0) -> tuple[int, str, str]:
 
 def _tidy(text: str) -> str:
     return str(text).replace("\u300c", "“").replace("\u300d", "”").replace("\u00b7", "-")
+
+
+def exact_dayun(pillars: list[str], gender: str, birth_year: int, starts: list[str], year: int) -> str:
+    """有准确交运日期时，某一年所在的大运；交运那年写清几月几日换运"""
+    age = year - birth_year
+    yang = STEMS.index(pillars[0][0]) % 2 == 0
+    forward = (yang and gender == "男") or (not yang and gender == "女")
+    mi = _gz_index(pillars[1])
+    gzs = [_gz(mi + k if forward else mi - k) for k in range(1, len(starts) + 1)]
+    ys = [int(x[:4]) for x in starts]
+    md = lambda x: f"{int(x[5:7])}月{int(x[8:10])}日"  # noqa: E731
+    if year < ys[0]:
+        return f"{year}年{age}岁，还没起运（{starts[0][:4]}年{md(starts[0])}交运）"
+    k = max(i for i, y in enumerate(ys) if y <= year)
+    if ys[k] == year:
+        before = f"走第{k}步大运{gzs[k - 1]}" if k > 0 else "还没起运"
+        return f"{year}年{age}岁，{md(starts[k])}前{before}，之后交第{k + 1}步大运{gzs[k]}"
+    end = f"至{starts[k + 1][:4]}年{md(starts[k + 1])}" if k + 1 < len(starts) else ""
+    return f"{year}年{age}岁，行第{k + 1}步大运{gzs[k]}（{starts[k][:4]}年{md(starts[k])}起{end}）"
 
 
 def _gz_index(gz: str) -> int:
@@ -203,6 +225,8 @@ async def _solar_to_pillars(req: ChartRequest, b: ChartBundle, place_hint: str =
     runs = (data.get("大运") or {}).get("运程") or []
     if runs:
         b.qiyun = int(runs[0]["起"])
+        b.dayun_starts = [str(r["起于"]) for r in runs if r.get("起于")]
+    b.qiyun_text = str((data.get("大运") or {}).get("起运年龄") or "")
     solar = data.get("真太阳时") or {}
     line = f"公历 {req.date} {req.time}"
     solar_hm = str(solar.get('真太阳时', ''))[-8:-3] if city else ""
@@ -248,6 +272,8 @@ async def _fill_birth_from_pillars(req: ChartRequest, b: ChartBundle, now_year: 
     line = f"按四柱反推约生于 {pick['date'][:7]}"
     if req.qiyun is None:
         line += f"，{pick['qiyun_text']}起运（{pick['direction']}）"
+        b.qiyun_text = pick["qiyun_text"]
+        b.dayun_starts = list(pick.get("starts") or [])
     b.source_lines.append(line)
     b.birth_date = pick["date"]
 
@@ -284,14 +310,33 @@ async def build_bundle(req: ChartRequest, school: str, now_year: int, now_month:
         args += ["--qiyun", str(b.qiyun)]
     for y in years:
         args += ["--liunian", str(y)]
-    if school == "盲派" and re.search(r"几月|哪个月|哪月|月份|每个月|逐月", b.question):
-        qy = question_years(b.question, b.birth_year)
-        target = qy[0] if qy else (now_year + 1 if "明年" in b.question else now_year)
-        args += ["--liuyue", str(target)]
+    if school == "盲派":
+        if b.qiyun_text:
+            args += ["--qiyun-text", b.qiyun_text]
+        if b.dayun_starts:
+            args += ["--starts", ",".join(b.dayun_starts)]
     code, out, err = await _run(args)
     if code != 0 or not out.strip():
         msg = (err or out).strip().splitlines()
         raise ChartError("事实包没算出来：" + (msg[-1] if msg else "未知原因"))
+    if school == "盲派":
+        # 精简事实包：不附十二长生表，合冲刑害这些都交给模型自己判断
+        b.facts = out.strip()
+    else:
+        b.facts = out.strip() + "\n\n" + _changsheng_for(b, years)
+    # 这几行会发出去：万一脚本和引擎里还有直角引号、中间点，换成中文双引号和短横线
+    b.source_lines = [_tidy(x) for x in b.source_lines]
+    if b.birth_year and b.qiyun is not None:
+        if school == "盲派" and b.dayun_starts:
+            line = lambda y: exact_dayun(b.pillars, b.gender, b.birth_year, b.dayun_starts, y)  # noqa: E731
+        else:
+            line = lambda y: current_dayun(b.pillars, b.gender, b.birth_year, b.qiyun, y)  # noqa: E731
+        b.current_dayun = line(now_year)
+        b.year_dayun = [line(y) for y in years if y != now_year]
+    return b
+
+
+def _changsheng_for(b: ChartBundle, years: list[int]) -> str:
     extra, extra_stems = [], []
     if b.birth_year and b.qiyun is not None:
         seen = set()
@@ -305,10 +350,4 @@ async def build_bundle(req: ChartRequest, school: str, now_year: int, now_month:
         gz = _gz((y - 4) % 60)
         extra.append((f"{y}年{gz}", gz[1]))
         extra_stems.append(gz[0])
-    b.facts = out.strip() + "\n\n" + changsheng_table(b.pillars, extra, extra_stems)
-    # 这几行会发给用户：万一脚本和引擎里还有直角引号、中间点，换成中文双引号和短横线
-    b.source_lines = [_tidy(x) for x in b.source_lines]
-    if b.birth_year and b.qiyun is not None:
-        b.current_dayun = current_dayun(b.pillars, b.gender, b.birth_year, b.qiyun, now_year)
-        b.year_dayun = [current_dayun(b.pillars, b.gender, b.birth_year, b.qiyun, y) for y in years if y != now_year]
-    return b
+    return changsheng_table(b.pillars, extra, extra_stems)
