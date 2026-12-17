@@ -9,17 +9,20 @@ from zoneinfo import ZoneInfo
 from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.star import Context, Star, StarTools, register
+from astrbot.api.web import error_response, json_response, request
 
 from .core.charting import ChartError
 from .core.facts import DEFAULT_FACT_PROMPT, chart_facts
 from .core.forward import bot_nickname, send_forward, send_text
 from .core.history import HistoryStore
 from .core.llm import KpError, run_chat
+from .core.quiz_service import QuizService
 from .core.render import to_nodes
 from .core.search import WebSearcher
+from .core.study import StudyStore
 
 PLUGIN_NAME = "astrbot_plugin_kp"
-VERSION = "1.5"
+VERSION = "2.0"
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 # 比消息合并插件（200000）等所有已知插件都高，保证最先拿到 kp 消息
 KP_PRIORITY = 1_000_000_000
@@ -28,6 +31,8 @@ WEEKDAYS = "一二三四五六日"
 DEFAULT_QUXIANG_PROMPT = "取象要从盘里推出来，再落到现实里。\n- 职业分开想三件事：做的是哪个领域，用什么方式做（上班、合伙、开店、接单、做自媒体等），面对的是谁。三件事各自从盘里找依据，可以自由组合，比如同样是体育，可以在学校教，可以开馆，也可以做内容。\n- 不要默认盘主在单位上班。官杀不只是领导，印不只是编制，财不只是工资，落象时回到干支本身的五行物象去想。\n- 职业之外，感情、家庭、居所、身体、钱怎么来怎么去，也都可以取象，用户问到哪块就往哪块落。\n- 落到常见的、普通人对得上号的行业和做法上。冷门新奇的职业名，只有盘里证据很具体或者用户自己提到时才说；拿不准时说清领域和做事方式就够了，不要编具体岗位名。\n- 拿不准某个行业现在的真实情况（怎么赚钱、门槛高不高、在扩张还是收缩），可以联网搜一下再说。搜索只用来核实现状，别拿它去找稀奇职业。"
 # kpclear（kp clear 也行，不分大小写）和 kp 清空 都是清掉 kp 的历史对话
 CLEAR_WORDS = {"clear", "清空"}
+# kpquiz（kp quiz 也行）和 kp 出题：整理易错点再出一套题，题在 AstrBot 后台的 kp 页面里做
+QUIZ_WORDS = {"quiz", "出题"}
 
 
 class KpTrigger(filter.CustomFilter):
@@ -62,7 +67,10 @@ class KpPlugin(Star):
         self.history: HistoryStore | None = None
         self._locks: dict[str, asyncio.Lock] = {}
         self._nick_cache: dict[str, str] = {}
+        self.study: StudyStore | None = None
+        self.quiz: QuizService | None = None
         KpTrigger.plugin = self
+        self._register_web()
 
     async def initialize(self):
         try:
@@ -72,11 +80,21 @@ class KpPlugin(Star):
 
             data_dir = Path(get_astrbot_plugin_data_path()) / PLUGIN_NAME
         self.history = HistoryStore(data_dir / "history")
-        logger.info(f"[kp] 已加载，白名单 {len(self._whitelist())} 个，历史目录 {data_dir / 'history'}")
+        self.study = StudyStore(data_dir / "study")
+        try:
+            n = self.study.import_history(data_dir / "history")
+            if n:
+                logger.info(f"[kp] 错题本：已把现有 kp 历史里的 {n} 轮对话导进学习记录")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[kp] 错题本：导入旧历史失败：{type(exc).__name__}: {exc}")
+        self.quiz = QuizService(self.study, self._quiz_provider, self._int)
+        logger.info(f"[kp] 已加载，白名单 {len(self._whitelist())} 个，数据目录 {data_dir}")
 
     async def terminate(self):
         if KpTrigger.plugin is self:
             KpTrigger.plugin = None
+        if self.quiz and self.quiz.busy() and self.quiz._task:
+            self.quiz._task.cancel()
 
     # ---------- 配置 ----------
     def _whitelist(self) -> set[str]:
@@ -118,9 +136,27 @@ class KpPlugin(Star):
             await self._say(event, "kp 对话历史已清空。")
             return
 
+        if question.lower() in QUIZ_WORDS:
+            await self._start_quiz(event)
+            return
+
         lock = self._locks.setdefault(uid, asyncio.Lock())
         async with lock:
             await self._answer(event, uid, question)
+
+    async def _start_quiz(self, event: AstrMessageEvent) -> None:
+        if self.quiz is None:
+            await self._say(event, "kp 错题本还没准备好，稍后再试。")
+            return
+
+        async def notify(text: str) -> None:
+            await self._say(event, text)
+
+        reason = self.quiz.start_generate(notify)
+        if reason:
+            await self._say(event, f"kp 出题：{reason}")
+        else:
+            await self._say(event, "开始出题了：先整理新的易错点，再出一套题，大概一两分钟，出好了告诉你。")
 
     # ---------- 回答 ----------
     async def _answer(self, event: AstrMessageEvent, uid: str, question: str) -> None:
@@ -197,6 +233,12 @@ class KpPlugin(Star):
         if image_urls:
             record = f"{full_question}\n[图片 {len(image_urls)} 张]".strip()
         self.history.append(uid, record, answer, rounds)
+        if self.study is not None:
+            try:
+                q = f"{question}\n[图片 {len(image_urls)} 张]".strip() if image_urls else question
+                self.study.add_log(uid, q, facts.chart if facts else "", answer)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"[kp] 学习记录没写进去：{type(exc).__name__}: {exc}")
 
         nodes = to_nodes(answer, self._int("node_max_chars", 3000))
         if nodes and facts and facts.zi_note:
@@ -245,6 +287,82 @@ class KpPlugin(Star):
         if self_id not in self._nick_cache or not self._nick_cache[self_id]:
             self._nick_cache[self_id] = await bot_nickname(event)
         return self._nick_cache[self_id] or self_id or "kp"
+
+    def _quiz_provider(self):
+        pid = str(self.config.get("quiz_provider_id", "") or "").strip()
+        pid = pid or str(self.config.get("provider_id", "") or "").strip()
+        return self.context.get_provider_by_id(pid) if pid else None
+
+    # ---------- 错题本网页接口（页面在 pages/quiz，挂在 AstrBot 后台里） ----------
+    def _register_web(self) -> None:
+        base = f"/{PLUGIN_NAME}/quiz"
+        routes = [
+            ("/overview", self.web_overview, ["GET"], "kp 错题本：概览"),
+            ("/generate", self.web_generate, ["POST"], "kp 错题本：出一套新题"),
+            ("/job", self.web_job, ["GET"], "kp 错题本：后台任务进度"),
+            ("/sets/<sid>", self.web_set, ["GET"], "kp 错题本：一套题"),
+            ("/sets/<sid>/submit", self.web_submit, ["POST"], "kp 错题本：交卷"),
+            ("/sets/<sid>/regrade", self.web_regrade, ["POST"], "kp 错题本：重新批改"),
+            ("/cards", self.web_cards, ["GET"], "kp 错题本：易错点"),
+            ("/cards/<cid>/delete", self.web_card_delete, ["POST"], "kp 错题本：删掉一条易错点"),
+        ]
+        try:
+            for path, handler, methods, desc in routes:
+                self.context.register_web_api(base + path, handler, methods, desc)
+        except Exception as exc:  # noqa: BLE001 - 老版本 AstrBot 没有这个接口时，kp 照常用，只是没有错题本页面
+            logger.warning(f"[kp] 错题本网页接口注册失败，kpquiz 出的题在网页上看不到：{type(exc).__name__}: {exc}")
+
+    @staticmethod
+    def _sid(sid: str) -> int | None:
+        return int(sid) if str(sid).isdigit() else None
+
+    async def web_overview(self):
+        if self.quiz is None:
+            return error_response("插件还没初始化好", status_code=503)
+        return json_response(self.quiz.overview())
+
+    async def web_generate(self):
+        if self.quiz is None:
+            return error_response("插件还没初始化好", status_code=503)
+        reason = self.quiz.start_generate()
+        return error_response(reason, status_code=409) if reason else json_response({"job": self.quiz.job})
+
+    async def web_job(self):
+        if self.quiz is None:
+            return error_response("插件还没初始化好", status_code=503)
+        return json_response(self.quiz.job)
+
+    async def web_set(self, sid: str):
+        n = self._sid(sid)
+        data = self.quiz.public_set(n) if (self.quiz and n is not None) else None
+        return json_response(data) if data else error_response("没有这套题", status_code=404)
+
+    async def web_submit(self, sid: str):
+        n = self._sid(sid)
+        if self.quiz is None or n is None:
+            return error_response("没有这套题", status_code=404)
+        payload = await request.json(default={})
+        reason = self.quiz.submit(n, payload.get("answers") if isinstance(payload, dict) else {})
+        return error_response(reason, status_code=409) if reason else json_response({"job": self.quiz.job})
+
+    async def web_regrade(self, sid: str):
+        n = self._sid(sid)
+        if self.quiz is None or n is None:
+            return error_response("没有这套题", status_code=404)
+        reason = self.quiz.regrade(n)
+        return error_response(reason, status_code=409) if reason else json_response({"job": self.quiz.job})
+
+    async def web_cards(self):
+        if self.quiz is None:
+            return error_response("插件还没初始化好", status_code=503)
+        cards = sorted(self.study.cards(), key=lambda c: (-(int(c.get("quiz_wrong", 0)) + int(c.get("seen", 1))),
+                                                           -int(c.get("last_seen", 0))))
+        return json_response({"cards": cards})
+
+    async def web_card_delete(self, cid: str):
+        if self.study is None or not self.study.delete_card(str(cid)):
+            return error_response("没有这条易错点", status_code=404)
+        return json_response({"deleted": cid})
 
     async def _say(self, event: AstrMessageEvent, text: str) -> None:
         try:

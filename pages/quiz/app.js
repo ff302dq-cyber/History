@@ -1,0 +1,595 @@
+// kp 错题本页面：挂在 AstrBot 后台里，通过 AstrBotPluginPage 桥调用插件接口。
+// 出题和批改在后台慢慢跑，这里每 2 秒问一次进度，免得单个请求超过 60 秒被掐掉。
+
+const bridge = window.AstrBotPluginPage;
+const app = document.getElementById("app");
+const toastEl = document.getElementById("toast");
+
+const TYPE_NAMES = { judge: "判断题", choice: "选择题", fix: "改错题", chart: "看盘题" };
+const PILLAR_NAMES = ["年", "月", "日", "时"];
+const LETTERS = "ABCDE";
+
+const state = {
+  view: "home", // home | do | result | cards
+  tab: "sets",
+  overview: null,
+  cards: null,
+  set: null,
+  index: 0,
+  answers: {},
+  waitingFor: null, // 正在等哪套题批改
+  pollTimer: null,
+  busy: false,
+};
+
+// ---------- 小工具 ----------
+function esc(text) {
+  return String(text ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function fmtTime(sec) {
+  if (!sec) return "";
+  const d = new Date(sec * 1000);
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${d.getMonth() + 1}月${d.getDate()}日 ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function fmtScore(n) {
+  if (n === null || n === undefined) return "";
+  return Number.isInteger(n) ? String(n) : n.toFixed(1);
+}
+
+let toastTimer = null;
+function toast(text) {
+  toastEl.textContent = text;
+  toastEl.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => (toastEl.hidden = true), 3200);
+}
+
+function errText(err) {
+  return (err && err.message) || String(err || "出错了");
+}
+
+function saveDraft() {
+  if (!state.set) return;
+  try {
+    localStorage.setItem(`kp-quiz-draft-${state.set.id}`, JSON.stringify(state.answers));
+  } catch (_) {
+    /* 有的浏览器在 iframe 里不让用本地存储，忽略 */
+  }
+}
+
+function loadDraft(id) {
+  try {
+    const raw = localStorage.getItem(`kp-quiz-draft-${id}`);
+    return raw ? JSON.parse(raw) || {} : {};
+  } catch (_) {
+    return {};
+  }
+}
+
+function dropDraft(id) {
+  try {
+    localStorage.removeItem(`kp-quiz-draft-${id}`);
+  } catch (_) {
+    /* 忽略 */
+  }
+}
+
+function answered(q) {
+  const v = state.answers[q.id];
+  if (q.type === "judge") return typeof v === "boolean";
+  if (q.type === "choice") return Number.isInteger(v);
+  return typeof v === "string" && v.trim() !== "";
+}
+
+function chartHtml(chart) {
+  if (!chart) return "";
+  const parts = String(chart).trim().split(/\s+/);
+  const pillars = parts.slice(0, 4);
+  const sex = parts[4] || "";
+  if (pillars.length !== 4) return `<p class="chart-note">${esc(chart)}</p>`;
+  const cells = pillars
+    .map((p, i) => `<div class="pillar"><small>${PILLAR_NAMES[i]}</small><span>${esc(p)}</span></div>`)
+    .join("");
+  return `<div class="chart">${cells}</div>${sex ? `<p class="chart-note">${esc(sex)}</p>` : ""}`;
+}
+
+function verdictClass(v) {
+  return { 对: "right", 部分对: "partial", 错: "wrong" }[v] || "gray";
+}
+
+function fmtAnswer(q, v) {
+  if (q.type === "judge") return typeof v === "boolean" ? (v ? "对" : "错") : "";
+  if (q.type === "choice") {
+    return Number.isInteger(v) && q.options && q.options[v] !== undefined ? `${LETTERS[v]}. ${q.options[v]}` : "";
+  }
+  return typeof v === "string" ? v : "";
+}
+
+// ---------- 接口 ----------
+const api = {
+  overview: () => bridge.apiGet("quiz/overview"),
+  job: () => bridge.apiGet("quiz/job"),
+  generate: () => bridge.apiPost("quiz/generate", {}),
+  set: (id) => bridge.apiGet(`quiz/sets/${id}`),
+  submit: (id, answers) => bridge.apiPost(`quiz/sets/${id}/submit`, { answers }),
+  regrade: (id) => bridge.apiPost(`quiz/sets/${id}/regrade`, {}),
+  cards: () => bridge.apiGet("quiz/cards"),
+  deleteCard: (id) => bridge.apiPost(`quiz/cards/${id}/delete`, {}),
+};
+
+// ---------- 轮询后台任务 ----------
+function stopPolling() {
+  clearTimeout(state.pollTimer);
+  state.pollTimer = null;
+}
+
+function startPolling() {
+  stopPolling();
+  const tick = async () => {
+    let job;
+    try {
+      job = await api.job();
+    } catch (err) {
+      state.pollTimer = setTimeout(tick, 4000);
+      return;
+    }
+    if (state.overview) state.overview.job = job;
+    if (job.running) {
+      updateJobBox(job);
+      state.pollTimer = setTimeout(tick, 2000);
+      return;
+    }
+    state.pollTimer = null;
+    await onJobFinished(job);
+  };
+  state.pollTimer = setTimeout(tick, 1500);
+}
+
+async function onJobFinished(job) {
+  if (job.error) toast(job.error);
+  if (job.kind === "generate" && !job.error && job.set_id) {
+    toast(`第 ${job.set_id} 套题出好了`);
+    if (state.view === "home") {
+      await openSet(job.set_id);
+      return;
+    }
+  }
+  if (state.waitingFor) {
+    const id = state.waitingFor;
+    state.waitingFor = null;
+    await openSet(id);
+    return;
+  }
+  if (state.view === "home") await refreshHome();
+}
+
+function updateJobBox(job) {
+  const box = document.getElementById("job-box");
+  if (box) box.outerHTML = jobHtml(job);
+  const step = document.getElementById("grade-step");
+  if (step) step.textContent = job.step || "正在批改";
+}
+
+function jobHtml(job) {
+  if (job && job.running) {
+    const what = job.kind === "grade" ? "批改中" : "出题中";
+    return `<div class="job" id="job-box"><div class="spinner"></div><div><b>${what}</b><br><span class="sub">${esc(job.step || "")}</span></div></div>`;
+  }
+  if (job && job.error && job.kind === "generate") {
+    return `<div class="job error" id="job-box"><div>上次出题没成功：${esc(job.error)}</div></div>`;
+  }
+  return `<div id="job-box"></div>`;
+}
+
+// ---------- 首页 ----------
+async function refreshHome() {
+  try {
+    state.overview = await api.overview();
+  } catch (err) {
+    app.innerHTML = `<p class="empty">打不开错题本：${esc(errText(err))}</p>`;
+    return;
+  }
+  if (state.tab === "cards") {
+    try {
+      state.cards = (await api.cards()).cards || [];
+    } catch (err) {
+      toast(errText(err));
+    }
+  }
+  renderHome();
+  if (state.overview.job && state.overview.job.running && !state.pollTimer) startPolling();
+}
+
+function renderHome() {
+  state.view = "home";
+  const o = state.overview || { cards: 0, records: 0, pending: 0, sets: [], job: {} };
+  const running = o.job && o.job.running;
+  const pending = o.pending ? `<span class="stat"><b>${o.pending}</b>条待整理</span>` : "";
+  app.innerHTML = `
+    <section class="hero">
+      <h1>kp 错题本</h1>
+      <div class="stats">
+        <span class="stat"><b>${o.cards}</b>个易错点</span>
+        <span class="stat"><b>${o.records}</b>条看盘记录</span>
+        ${pending}
+      </div>
+    </section>
+    <button class="big-btn" id="gen" ${running ? "disabled" : ""}>出一套新题</button>
+    ${jobHtml(o.job)}
+    <div class="tabs">
+      <button data-tab="sets" class="${state.tab === "sets" ? "on" : ""}">套题</button>
+      <button data-tab="cards" class="${state.tab === "cards" ? "on" : ""}">易错点</button>
+    </div>
+    <div class="list" id="list">${state.tab === "sets" ? setsHtml(o.sets) : cardsHtml(state.cards)}</div>
+  `;
+  document.getElementById("gen").onclick = generate;
+  app.querySelectorAll("[data-tab]").forEach((b) => {
+    b.onclick = async () => {
+      state.tab = b.dataset.tab;
+      if (state.tab === "cards") state.cards = null;
+      renderHome();
+      if (state.tab === "cards") await loadCards();
+    };
+  });
+  bindList();
+}
+
+function setsHtml(sets) {
+  if (!sets || !sets.length) {
+    return `<p class="empty">还没有题。点上面的按钮出第一套吧。</p>`;
+  }
+  return sets
+    .map((s) => {
+      let chip;
+      if (s.status === "new") chip = `<span class="chip new">没做</span>`;
+      else if (s.status === "grading") chip = `<span class="chip grading">批改中</span>`;
+      else chip = `<span class="chip done">${fmtScore(s.score)} / ${s.total}</span>`;
+      return `<button class="set-item" data-set="${s.id}">
+        <span><span class="title">第 ${s.id} 套</span><br><span class="sub">${fmtTime(s.created)}　${s.total} 道题</span></span>
+        ${chip}
+      </button>`;
+    })
+    .join("");
+}
+
+function cardsHtml(cards) {
+  if (cards === null || cards === undefined) return `<p class="loading">正在加载易错点……</p>`;
+  if (!cards.length) return `<p class="empty">还没有易错点。出一套题时会先从看盘记录里整理。</p>`;
+  return cards
+    .map(
+      (c) => `<div class="card">
+        <h3>${esc(c.topic)}</h3>
+        <div>
+          <span class="chip type">对话里出现 ${c.seen || 1} 次</span>
+          <span class="chip ${c.quiz_wrong ? "wrong" : "gray"}">做题 对 ${c.quiz_right || 0} 错 ${c.quiz_wrong || 0}</span>
+        </div>
+        ${c.wrong ? `<div class="row"><span class="label">你当时</span><span class="pre">${esc(c.wrong)}</span></div>` : ""}
+        ${c.right ? `<div class="row"><span class="label">正确</span><span class="pre">${esc(c.right)}</span></div>` : ""}
+        ${c.basis ? `<div class="row"><span class="label">依据</span><span class="pre">${esc(c.basis)}</span></div>` : ""}
+        ${c.chart ? `<div class="row"><span class="label">出自</span>${esc(c.chart)}</div>` : ""}
+        <div class="card-actions"><button class="link-btn" data-del="${esc(c.id)}">这条不算，删掉</button></div>
+      </div>`,
+    )
+    .join("");
+}
+
+function bindList() {
+  app.querySelectorAll("[data-set]").forEach((b) => (b.onclick = () => openSet(Number(b.dataset.set))));
+  app.querySelectorAll("[data-del]").forEach((b) => (b.onclick = () => deleteCard(b.dataset.del)));
+}
+
+async function loadCards() {
+  try {
+    state.cards = (await api.cards()).cards || [];
+  } catch (err) {
+    state.cards = [];
+    toast(errText(err));
+  }
+  if (state.view === "home" && state.tab === "cards") {
+    document.getElementById("list").innerHTML = cardsHtml(state.cards);
+    bindList();
+  }
+}
+
+async function deleteCard(id) {
+  const card = (state.cards || []).find((c) => c.id === id);
+  if (!confirm(`删掉这条易错点？\n\n${card ? card.topic : id}\n\n删了以后不会再按它出题。`)) return;
+  try {
+    await api.deleteCard(id);
+    state.cards = (state.cards || []).filter((c) => c.id !== id);
+    if (state.overview) state.overview.cards = Math.max((state.overview.cards || 1) - 1, 0);
+    toast("删掉了");
+    renderHome();
+  } catch (err) {
+    toast(errText(err));
+  }
+}
+
+async function generate() {
+  const btn = document.getElementById("gen");
+  if (btn) btn.disabled = true;
+  try {
+    const res = await api.generate();
+    if (state.overview) state.overview.job = res.job;
+    updateJobBox(res.job);
+    startPolling();
+  } catch (err) {
+    toast(errText(err));
+    if (btn) btn.disabled = false;
+  }
+}
+
+// ---------- 打开一套题 ----------
+async function openSet(id) {
+  stopPolling();
+  let s;
+  try {
+    s = await api.set(id);
+  } catch (err) {
+    toast(errText(err));
+    await refreshHome();
+    return;
+  }
+  state.set = s;
+  window.scrollTo(0, 0);
+  if (s.status === "new") {
+    state.answers = loadDraft(id);
+    state.index = 0;
+    renderDo();
+  } else if (s.status === "grading") {
+    state.waitingFor = id;
+    renderGrading();
+    startPolling();
+  } else {
+    dropDraft(id);
+    renderResult();
+  }
+}
+
+function backHome() {
+  stopPolling();
+  state.set = null;
+  state.waitingFor = null;
+  window.scrollTo(0, 0);
+  refreshHome();
+}
+
+// ---------- 做题 ----------
+function renderDo() {
+  state.view = "do";
+  const s = state.set;
+  const qs = s.questions;
+  const q = qs[state.index];
+  const last = state.index === qs.length - 1;
+  const pct = Math.round(((state.index + 1) / qs.length) * 100);
+
+  let input = "";
+  if (q.type === "judge") {
+    const v = state.answers[q.id];
+    input = `<div class="options judge">
+      <button class="opt ${v === true ? "on" : ""}" data-judge="1">对</button>
+      <button class="opt ${v === false ? "on" : ""}" data-judge="0">错</button>
+    </div>`;
+  } else if (q.type === "choice") {
+    const v = state.answers[q.id];
+    input = `<div class="options">${q.options
+      .map(
+        (o, i) =>
+          `<button class="opt ${v === i ? "on" : ""}" data-choice="${i}"><span class="letter">${LETTERS[i]}</span><span class="pre">${esc(o)}</span></button>`,
+      )
+      .join("")}</div>`;
+  } else {
+    const hint = q.type === "fix" ? "指出错在哪，再写出正确的说法" : "写下你的判断和理由";
+    input = `<textarea id="text" placeholder="${hint}">${esc(state.answers[q.id] || "")}</textarea>`;
+  }
+
+  const dots = qs
+    .map(
+      (x, i) =>
+        `<button class="dot ${answered(x) ? "done" : ""} ${i === state.index ? "cur" : ""}" data-go="${i}">${i + 1}</button>`,
+    )
+    .join("");
+
+  app.innerHTML = `
+    <div class="topbar">
+      <button class="back" id="back">返回</button>
+      <span class="sub">第 ${s.id} 套　${state.index + 1} / ${qs.length}</span>
+    </div>
+    <div class="progress"><div style="width:${pct}%"></div></div>
+    <div class="card">
+      <span class="chip type">${TYPE_NAMES[q.type] || q.type}</span>
+      <div class="stem pre">${esc(q.stem)}</div>
+      ${chartHtml(q.chart)}
+      ${input}
+    </div>
+    <div class="dots">${dots}</div>
+    <nav class="nav"><div class="nav-inner">
+      <button id="prev" ${state.index === 0 ? "disabled" : ""}>上一题</button>
+      ${last ? `<button class="submit" id="submit">交卷</button>` : `<button class="primary" id="next">下一题</button>`}
+    </div></nav>
+  `;
+
+  document.getElementById("back").onclick = () => {
+    saveDraft();
+    backHome();
+  };
+  document.getElementById("prev").onclick = () => go(state.index - 1);
+  const next = document.getElementById("next");
+  if (next) next.onclick = () => go(state.index + 1);
+  const submitBtn = document.getElementById("submit");
+  if (submitBtn) submitBtn.onclick = submit;
+  app.querySelectorAll("[data-go]").forEach((b) => (b.onclick = () => go(Number(b.dataset.go))));
+  app.querySelectorAll("[data-judge]").forEach(
+    (b) =>
+      (b.onclick = () => {
+        state.answers[q.id] = b.dataset.judge === "1";
+        saveDraft();
+        renderDo();
+      }),
+  );
+  app.querySelectorAll("[data-choice]").forEach(
+    (b) =>
+      (b.onclick = () => {
+        state.answers[q.id] = Number(b.dataset.choice);
+        saveDraft();
+        renderDo();
+      }),
+  );
+  const text = document.getElementById("text");
+  if (text) {
+    text.oninput = () => {
+      state.answers[q.id] = text.value;
+      saveDraft();
+      const dot = app.querySelector(`[data-go="${state.index}"]`);
+      if (dot) dot.classList.toggle("done", text.value.trim() !== "");
+    };
+  }
+}
+
+function go(i) {
+  if (i < 0 || i >= state.set.questions.length) return;
+  state.index = i;
+  window.scrollTo(0, 0);
+  renderDo();
+}
+
+async function submit() {
+  if (state.busy) return;
+  const s = state.set;
+  const missing = s.questions.map((q, i) => (answered(q) ? 0 : i + 1)).filter(Boolean);
+  const msg = missing.length
+    ? `还有 ${missing.length} 道没做（第 ${missing.join("、")} 题），没做的按错算。确定交卷？`
+    : "确定交卷？交了就不能改了。";
+  if (!confirm(msg)) return;
+
+  const answers = {};
+  for (const q of s.questions) {
+    const v = state.answers[q.id];
+    if (answered(q)) answers[q.id] = typeof v === "string" ? v.trim() : v;
+  }
+  state.busy = true;
+  const btn = document.getElementById("submit");
+  if (btn) btn.disabled = true;
+  try {
+    const res = await api.submit(s.id, answers);
+    dropDraft(s.id);
+    if (res.job && res.job.running && res.job.kind === "grade") {
+      state.waitingFor = s.id;
+      renderGrading(res.job.step);
+      startPolling();
+    } else {
+      await openSet(s.id);
+    }
+  } catch (err) {
+    toast(errText(err));
+    if (btn) btn.disabled = false;
+  } finally {
+    state.busy = false;
+  }
+}
+
+function renderGrading(step) {
+  state.view = "grading";
+  app.innerHTML = `
+    <div class="topbar"><button class="back" id="back">返回</button><span class="sub">第 ${state.set.id} 套</span></div>
+    <div class="job"><div class="spinner"></div><div><b>交卷成功</b><br><span class="sub" id="grade-step">${esc(step || "正在批改主观题")}</span></div></div>
+    <p class="empty">判断题和选择题已经批好了，改错题和看盘题交给模型批，一般几十秒。<br>可以先返回，批好了在列表里能看到分数。</p>
+  `;
+  document.getElementById("back").onclick = backHome;
+}
+
+// ---------- 成绩 ----------
+function renderResult() {
+  state.view = "result";
+  const s = state.set;
+  const results = s.results || {};
+  const ungraded = s.questions.some((q) => (results[q.id] || {}).verdict === "未批改");
+  const right = s.questions.filter((q) => (results[q.id] || {}).verdict === "对").length;
+
+  const items = s.questions
+    .map((q, i) => {
+      const r = results[q.id] || {};
+      const vc = verdictClass(r.verdict);
+      const mine = fmtAnswer(q, (s.answers || {})[q.id]);
+      const correct = fmtAnswer(q, q.answer);
+      const topics = (q.card_topics || []).filter(Boolean);
+      const options =
+        q.type === "choice"
+          ? `<div class="row pre">${q.options.map((o, k) => `${LETTERS[k]}. ${esc(o)}`).join("\n")}</div>`
+          : "";
+      return `<div class="card">
+        <div class="q-head">
+          <span class="q-no">${i + 1}</span>
+          <span class="chip type">${TYPE_NAMES[q.type] || q.type}</span>
+          <span class="chip ${vc}">${esc(r.verdict || "未批改")}</span>
+        </div>
+        <div class="stem pre">${esc(q.stem)}</div>
+        ${chartHtml(q.chart)}
+        ${options}
+        <div class="answer-box mine ${vc}"><span class="label">你的答案</span><span class="pre">${mine ? esc(mine) : "没作答"}</span></div>
+        <div class="answer-box"><span class="label">参考答案</span><span class="pre">${esc(correct)}</span></div>
+        ${r.comment && r.comment !== "没作答" ? `<div class="answer-box"><span class="label">批改意见</span><span class="pre">${esc(r.comment)}</span></div>` : ""}
+        ${q.explanation ? `<div class="answer-box"><span class="label">解析</span><span class="pre">${esc(q.explanation)}</span></div>` : ""}
+        ${topics.length ? `<div class="row"><span class="label">考点</span>${topics.map(esc).join("；")}</div>` : ""}
+      </div>`;
+    })
+    .join("");
+
+  app.innerHTML = `
+    <div class="topbar"><button class="back" id="back">返回</button><span class="sub">第 ${s.id} 套　${fmtTime(s.created)}</span></div>
+    <div class="score">
+      <div class="num">${fmtScore(s.score)}</div>
+      <div class="of">满分 ${s.questions.length}，全对 ${right} 道</div>
+    </div>
+    ${ungraded ? `<button class="big-btn teal" id="regrade">有题没批改成，重新批改</button>` : ""}
+    <div class="list">${items}</div>
+    <button class="big-btn" id="again">再来一套</button>
+  `;
+  document.getElementById("back").onclick = backHome;
+  const re = document.getElementById("regrade");
+  if (re) {
+    re.onclick = async () => {
+      re.disabled = true;
+      try {
+        await api.regrade(s.id);
+        state.waitingFor = s.id;
+        renderGrading("正在重新批改");
+        startPolling();
+      } catch (err) {
+        toast(errText(err));
+        re.disabled = false;
+      }
+    };
+  }
+  document.getElementById("again").onclick = async () => {
+    state.set = null;
+    state.tab = "sets";
+    await refreshHome();
+    await generate();
+  };
+}
+
+// ---------- 启动 ----------
+function applyTheme(ctx) {
+  document.documentElement.classList.toggle("dark", !!(ctx && ctx.isDark));
+}
+
+async function boot() {
+  if (!bridge) {
+    app.innerHTML = `<p class="empty">这个页面要在 AstrBot 后台里打开。</p>`;
+    return;
+  }
+  const ctx = await bridge.ready();
+  applyTheme(ctx);
+  if (typeof bridge.onContext === "function") bridge.onContext(applyTheme);
+  await refreshHome();
+}
+
+boot();

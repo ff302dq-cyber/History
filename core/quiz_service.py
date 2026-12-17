@@ -1,0 +1,289 @@
+"""kp 错题本的调度：出题和批改都放在后台任务里跑，网页轮询进度（网页每个请求最多等 60 秒）。
+
+同一时间只跑一个任务，免得连点几下出好几套、或者一边出题一边批改抢模型。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from typing import Any, Awaitable, Callable
+
+from astrbot.api import logger
+
+from .quiz import (
+    QuizError,
+    extract_batches,
+    extract_cards,
+    grade_subjective,
+    make_questions,
+    merge_cards,
+    pick_cards,
+)
+from .study import StudyStore
+
+Notify = Callable[[str], Awaitable[None]]
+
+
+class QuizService:
+    def __init__(self, store: StudyStore, get_provider: Callable[[], Any], get_int: Callable[[str, int], int]):
+        self.store = store
+        self._get_provider = get_provider
+        self._get_int = get_int
+        self.job: dict = {"running": False, "kind": "", "step": "", "error": "", "set_id": None}
+        self._task: asyncio.Task | None = None
+
+    # ---------- 任务 ----------
+    def busy(self) -> bool:
+        return bool(self._task and not self._task.done())
+
+    def _start(self, kind: str, coro_fn: Callable[[], Awaitable[None]]) -> None:
+        self.job = {"running": True, "kind": kind, "step": "准备中", "error": "", "set_id": None,
+                    "started": int(time.time())}
+
+        async def runner():
+            try:
+                await coro_fn()
+            except QuizError as exc:
+                self.job["error"] = str(exc)
+            except Exception as exc:  # noqa: BLE001
+                logger.error(f"[kp] 错题本任务失败：{type(exc).__name__}: {exc}", exc_info=True)
+                self.job["error"] = f"{type(exc).__name__}: {str(exc)[:150]}"
+            finally:
+                self.job["running"] = False
+                self.job["finished"] = int(time.time())
+
+        self._task = asyncio.create_task(runner())
+
+    def _step(self, text: str) -> None:
+        self.job["step"] = text
+
+    def _provider(self):
+        provider = self._get_provider()
+        if provider is None or not hasattr(provider, "text_chat"):
+            raise QuizError("插件配置里还没选出题模型，kp 专用模型也没选")
+        return provider
+
+    def _timeout(self) -> int:
+        return max(self._get_int("quiz_timeout", 300), 30)
+
+    # ---------- 出题 ----------
+    def start_generate(self, notify: Notify | None = None) -> str:
+        """返回空字符串表示已开工，否则返回不能开工的原因"""
+        if self.busy():
+            return "上一个任务还在跑，等它跑完再来"
+
+        async def work():
+            sid = await self._generate()
+            if notify:
+                s = self.store.get_set(sid) or {}
+                await notify(f"第 {sid} 套题出好了，共 {len(s.get('questions', []))} 道，去 AstrBot 后台的 kp 页面做题。")
+
+        async def work_safe():
+            try:
+                await work()
+            except Exception as exc:
+                if notify:
+                    try:
+                        await notify(f"kp 出题失败：{exc}")
+                    except Exception:  # noqa: BLE001
+                        pass
+                raise
+
+        self._start("generate", work_safe)
+        return ""
+
+    async def _generate(self) -> int:
+        provider = self._provider()
+        timeout = self._timeout()
+        size = min(max(self._get_int("quiz_size", 10), 4), 30)
+        now = int(time.time())
+        st = self.store.state()
+        entries = self.store.log_entries()
+        cards = self.store.cards()
+
+        new = [(i, e) for i, e in enumerate(entries) if i >= st["cursor"]]
+        batches = extract_batches(new)
+        for bi, batch in enumerate(batches, 1):
+            self._step(f"正在整理易错点（第 {bi} 批，共 {len(batches)} 批）")
+            found = await extract_cards(provider, batch, cards, timeout)
+            merge_cards(cards, found, st, now)
+            st["cursor"] = batch[-1][0] + 1
+            self.store.save_cards(cards)
+            self.store.save_state(st)
+        if not cards:
+            raise QuizError("还没整理出易错点。多用 kp 看几张盘，看盘时说说自己的判断，被纠正过的地方才会变成错题。")
+
+        self._step("正在出题")
+        picked = pick_cards(cards, min(len(cards), max(3, (size + 1) // 2)), now)
+        charts: list[str] = []
+        for c in picked + [{"chart": e.get("chart", "")} for e in reversed(entries[-40:])]:
+            ch = str(c.get("chart") or "").strip()
+            if ch and ch not in charts:
+                charts.append(ch)
+        charts = charts[:8]
+        ids = {c["id"] for c in picked}
+        recent = []
+        for s in self.store.all_sets()[-5:]:
+            recent += [q["stem"] for q in s.get("questions", []) if ids & set(q.get("cards", []))]
+        questions = await make_questions(provider, picked, charts, recent[-30:], size, timeout)
+
+        sid = st["next_set"]
+        st["next_set"] = sid + 1
+        self.store.save_state(st)
+        self.store.save_set({
+            "id": sid, "created": now, "status": "new", "questions": questions,
+            "answers": {}, "results": {}, "score": None, "total": len(questions),
+        })
+        self.job["set_id"] = sid
+        self._step("出好了")
+        return sid
+
+    # ---------- 交卷和批改 ----------
+    def submit(self, sid: int, answers: dict) -> str:
+        """返回空字符串表示收下了，否则返回原因"""
+        s = self.store.get_set(sid)
+        if not s:
+            return "没有这套题"
+        if s.get("status") != "new":
+            return "这套题已经交过卷了"
+        if self.busy():
+            return "后台还有任务在跑（可能在出题），等它跑完再交卷"
+        answers = answers if isinstance(answers, dict) else {}
+        clean_answers, results, pending = {}, {}, []
+        for q in s["questions"]:
+            v = answers.get(q["id"])
+            if q["type"] == "judge":
+                v = v if isinstance(v, bool) else None
+                results[q["id"]] = {"verdict": "对" if v is not None and v == q["answer"] else "错",
+                                    "comment": "" if v is not None else "没作答"}
+            elif q["type"] == "choice":
+                v = v if isinstance(v, int) and not isinstance(v, bool) and 0 <= v < len(q["options"]) else None
+                results[q["id"]] = {"verdict": "对" if v is not None and v == q["answer"] else "错",
+                                    "comment": "" if v is not None else "没作答"}
+            else:
+                v = str(v or "").strip()[:3000]
+                if v:
+                    pending.append({**q, "user": v})
+                else:
+                    results[q["id"]] = {"verdict": "错", "comment": "没作答"}
+            clean_answers[q["id"]] = v
+        s["answers"], s["results"], s["submitted_at"] = clean_answers, results, int(time.time())
+        if not pending:
+            self._finish(s)
+            return ""
+        s["status"] = "grading"
+        self.store.save_set(s)
+
+        async def work():
+            self.job["set_id"] = sid
+            self._step("正在批改主观题")
+            try:
+                graded = await grade_subjective(self._provider(), pending, self._timeout())
+            except Exception as exc:  # noqa: BLE001 - 批改失败也要把这套题收尾，不能一直卡在批改中
+                graded = {}
+                self.job["error"] = f"批改失败：{exc}"
+            cur = self.store.get_set(sid) or s
+            for it in pending:
+                cur["results"][it["id"]] = graded.get(it["id"]) or {"verdict": "未批改", "comment": "模型没给出批改，可以点重新批改"}
+            self._finish(cur)
+            self._step("批改好了")
+
+        self._start("grade", work)
+        return ""
+
+    def regrade(self, sid: int) -> str:
+        """把没批改成的主观题再批一次"""
+        s = self.store.get_set(sid)
+        if not s or s.get("status") != "done":
+            return "这套题还不能重新批改"
+        if self.busy():
+            return "后台还有任务在跑，等它跑完再来"
+        todo = [q for q in s["questions"] if (s["results"].get(q["id"]) or {}).get("verdict") == "未批改"]
+        if not todo:
+            return "这套题没有需要重新批改的"
+        pending = [{**q, "user": s["answers"].get(q["id"], "")} for q in todo]
+
+        async def work():
+            self.job["set_id"] = sid
+            self._step("正在重新批改")
+            graded = await grade_subjective(self._provider(), pending, self._timeout())
+            cur = self.store.get_set(sid) or s
+            newly = [it for it in pending if it["id"] in graded]
+            for it in newly:
+                cur["results"][it["id"]] = graded[it["id"]]
+            self._score(cur)
+            self._update_cards(cur, newly)
+            self.store.save_set(cur)
+            self._step("批改好了")
+
+        self._start("grade", work)
+        return ""
+
+    @staticmethod
+    def _score(s: dict) -> None:
+        points = {"对": 1.0, "部分对": 0.5}
+        s["score"] = sum(points.get((s["results"].get(q["id"]) or {}).get("verdict"), 0.0) for q in s["questions"])
+
+    def _update_cards(self, s: dict, questions: list[dict]) -> None:
+        cards = self.store.cards()
+        by_id = {c["id"]: c for c in cards}
+        now = int(time.time())
+        for q in questions:
+            verdict = (s["results"].get(q["id"]) or {}).get("verdict")
+            if verdict not in ("对", "部分对", "错"):
+                continue
+            for cid in q.get("cards", []):
+                c = by_id.get(cid)
+                if not c:
+                    continue
+                key = "quiz_right" if verdict == "对" else "quiz_wrong"
+                c[key] = int(c.get(key, 0)) + 1
+                c["last_quizzed"] = now
+        self.store.save_cards(cards)
+
+    def _finish(self, s: dict) -> None:
+        self._score(s)
+        s["status"] = "done"
+        self._update_cards(s, s["questions"])
+        self.store.save_set(s)
+
+    # ---------- 给网页的数据 ----------
+    def _rescue_stuck(self) -> None:
+        """批改中途 AstrBot 重启的话，那套题会一直停在批改中：没任务在跑时把它收尾，没批的标成未批改"""
+        if self.busy():
+            return
+        for s in self.store.all_sets():
+            if s.get("status") != "grading":
+                continue
+            s.setdefault("results", {})
+            for q in s.get("questions", []):
+                if q["id"] not in s["results"]:
+                    s["results"][q["id"]] = {"verdict": "未批改", "comment": "批改被打断了，可以点重新批改"}
+            self._finish(s)
+
+    def overview(self) -> dict:
+        self._rescue_stuck()
+        st = self.store.state()
+        log_n = len(self.store.log_entries())
+        sets = [{
+            "id": s["id"], "created": s.get("created", 0), "status": s.get("status", "new"),
+            "total": len(s.get("questions", [])), "score": s.get("score"),
+        } for s in reversed(self.store.all_sets())]
+        return {"cards": len(self.store.cards()), "records": log_n, "pending": max(log_n - st["cursor"], 0),
+                "sets": sets, "job": self.job}
+
+    def public_set(self, sid: int) -> dict | None:
+        self._rescue_stuck()
+        s = self.store.get_set(sid)
+        if not s:
+            return None
+        if s.get("status") == "new":  # 没交卷前不给答案和解析
+            hidden = []
+            for q in s["questions"]:
+                hidden.append({k: v for k, v in q.items() if k not in ("answer", "explanation")})
+            return {**s, "questions": hidden, "answers": {}, "results": {}}
+        cards = {c["id"]: c.get("topic", "") for c in self.store.cards()}
+        for q in s["questions"]:
+            q["card_topics"] = [cards[c] for c in q.get("cards", []) if c in cards]
+        return s

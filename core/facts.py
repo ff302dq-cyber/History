@@ -26,6 +26,7 @@ DEFAULT_FACT_PROMPT = "旬空大部分时候不用论。只有问到流年大运
 class ChartFacts:
     block: str          # 附在问题后面给模型看的那一大段
     zi_note: str = ""   # 子时附近的提醒，只发给用户
+    chart: str = ""     # “四柱 乾造/坤造”，记进学习记录给出题用
 
 
 def _chart_lines(bundle) -> list[str]:
@@ -52,4 +53,5 @@ async def chart_facts(text: str, school: str, now_year: int, now_month: int,
         "【这张盘】\n" + "\n".join(_chart_lines(bundle))
         + f"\n\n【事实包（{school}）】\n{note}\n\n{bundle.facts}"
     )
-    return ChartFacts(block=block, zi_note=bundle.zi_note)
+    chart = f"{' '.join(bundle.pillars)} {'乾造' if bundle.gender == '男' else '坤造'}"
+    return ChartFacts(block=block, zi_note=bundle.zi_note, chart=chart)

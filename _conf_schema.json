@@ -95,5 +95,24 @@
     "type": "int",
     "hint": "某一节超过这个字数，就按段落拆成多个节点",
     "default": 3000
+  },
+  "quiz_provider_id": {
+    "description": "错题本出题模型",
+    "type": "string",
+    "_special": "select_provider",
+    "hint": "整理易错点、出题、批改用的模型。留空就用上面的 kp 专用模型。错题本在 AstrBot 后台左侧的插件页面里，私聊发 kpquiz 也能出题",
+    "default": ""
+  },
+  "quiz_size": {
+    "description": "每套题数",
+    "type": "int",
+    "hint": "判断、选择、改错、看盘四种按比例搭配，最少 4 道，最多 30 道",
+    "default": 10
+  },
+  "quiz_timeout": {
+    "description": "错题本单次调用超时（秒）",
+    "type": "int",
+    "hint": "整理易错点、出题、批改各自调一次模型，每次最多等这么久",
+    "default": 300
   }
 }
