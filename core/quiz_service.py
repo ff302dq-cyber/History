@@ -23,15 +23,19 @@ from .quiz import (
 from .study import StudyStore
 
 Notify = Callable[[str], Awaitable[None]]
+GRADE_PARALLEL = 4  # 主观题同时批几道
 
 
 class QuizService:
-    def __init__(self, store: StudyStore, get_provider: Callable[[], Any], get_int: Callable[[str, int], int]):
+    def __init__(self, store: StudyStore, get_provider: Callable[[], Any], get_int: Callable[[str, int], int],
+                 notify: Notify | None = None):
         self.store = store
         self._get_provider = get_provider
         self._get_int = get_int
+        self._notify_fn = notify
         self.job: dict = {"running": False, "kind": "", "step": "", "error": "", "set_id": None}
         self._task: asyncio.Task | None = None
+        self._bg: set[asyncio.Task] = set()
 
     # ---------- 任务 ----------
     def busy(self) -> bool:
@@ -55,6 +59,15 @@ class QuizService:
 
         self._task = asyncio.create_task(runner())
 
+    async def _notify(self, text: str) -> None:
+        """所有通知都走 QQ 小窗，发不出去只记日志"""
+        if not self._notify_fn:
+            return
+        try:
+            await self._notify_fn(text)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[kp] 错题本通知没发出去：{type(exc).__name__}: {exc}")
+
     def _step(self, text: str) -> None:
         self.job["step"] = text
 
@@ -68,29 +81,21 @@ class QuizService:
         return max(self._get_int("quiz_timeout", 300), 30)
 
     # ---------- 出题 ----------
-    def start_generate(self, notify: Notify | None = None) -> str:
-        """返回空字符串表示已开工，否则返回不能开工的原因"""
+    def start_generate(self) -> str:
+        """返回空字符串表示已开工，否则返回不能开工的原因。出好或出错都发 QQ 小窗"""
         if self.busy():
             return "上一个任务还在跑，等它跑完再来"
 
         async def work():
-            sid = await self._generate()
-            if notify:
-                s = self.store.get_set(sid) or {}
-                await notify(f"第 {sid} 套题出好了，共 {len(s.get('questions', []))} 道，去 AstrBot 后台的 kp 页面做题。")
-
-        async def work_safe():
             try:
-                await work()
+                sid = await self._generate()
             except Exception as exc:
-                if notify:
-                    try:
-                        await notify(f"kp 出题失败：{exc}")
-                    except Exception:  # noqa: BLE001
-                        pass
+                await self._notify(f"kp 错题本：这次没出成题。{exc}")
                 raise
+            s = self.store.get_set(sid) or {}
+            await self._notify(f"kp 错题本：第 {sid} 套题出好了，共 {len(s.get('questions', []))} 道，去 AstrBot 后台的 kp 错题本页面做题。")
 
-        self._start("generate", work_safe)
+        self._start("generate", work)
         return ""
 
     async def _generate(self) -> int:
@@ -171,23 +176,23 @@ class QuizService:
         s["answers"], s["results"], s["submitted_at"] = clean_answers, results, int(time.time())
         if not pending:
             self._finish(s)
+            t = asyncio.create_task(self._notify(self._report(s)))
+            self._bg.add(t)
+            t.add_done_callback(self._bg.discard)
             return ""
+        pending = self._with_points(pending)
         s["status"] = "grading"
         self.store.save_set(s)
 
         async def work():
             self.job["set_id"] = sid
-            self._step("正在批改主观题")
-            try:
-                graded = await grade_subjective(self._provider(), pending, self._timeout())
-            except Exception as exc:  # noqa: BLE001 - 批改失败也要把这套题收尾，不能一直卡在批改中
-                graded = {}
-                self.job["error"] = f"批改失败：{exc}"
+            graded, error = await self._grade_all(pending, "正在批改")
             cur = self.store.get_set(sid) or s
             for it in pending:
                 cur["results"][it["id"]] = graded.get(it["id"]) or {"verdict": "未批改", "comment": "模型没给出批改，可以点重新批改"}
             self._finish(cur)
             self._step("批改好了")
+            await self._notify(self._report(cur, error))
 
         self._start("grade", work)
         return ""
@@ -202,12 +207,11 @@ class QuizService:
         todo = [q for q in s["questions"] if (s["results"].get(q["id"]) or {}).get("verdict") == "未批改"]
         if not todo:
             return "这套题没有需要重新批改的"
-        pending = [{**q, "user": s["answers"].get(q["id"], "")} for q in todo]
+        pending = self._with_points([{**q, "user": s["answers"].get(q["id"], "")} for q in todo])
 
         async def work():
             self.job["set_id"] = sid
-            self._step("正在重新批改")
-            graded = await grade_subjective(self._provider(), pending, self._timeout())
+            graded, error = await self._grade_all(pending, "正在重新批改")
             cur = self.store.get_set(sid) or s
             newly = [it for it in pending if it["id"] in graded]
             for it in newly:
@@ -216,9 +220,73 @@ class QuizService:
             self._update_cards(cur, newly)
             self.store.save_set(cur)
             self._step("批改好了")
+            await self._notify(self._report(cur, error, again=True))
 
         self._start("grade", work)
         return ""
+
+    def _with_points(self, items: list[dict]) -> list[dict]:
+        """给批改的模型带上这道题考的易错点，判得更准"""
+        cards = {c["id"]: c for c in self.store.cards()}
+        for it in items:
+            it["points"] = [
+                f"{c.get('topic', '')}：{c.get('right', '')}" + (f"（依据：{c['basis']}）" if c.get("basis") else "")
+                for c in (cards.get(cid) for cid in it.get("cards", [])) if c
+            ]
+        return items
+
+    async def _grade_all(self, pending: list[dict], label: str) -> tuple[dict, str]:
+        """每道主观题单独调一次模型，几道一起跑；没批成的再单独补批一轮。全部批完才返回"""
+        try:
+            provider = self._provider()
+        except QuizError as exc:
+            return {}, str(exc)
+        timeout = self._timeout()
+        sem = asyncio.Semaphore(GRADE_PARALLEL)
+        graded: dict[str, dict] = {}
+        errors: list[str] = []
+        done = 0
+
+        async def one(it: dict) -> None:
+            nonlocal done
+            async with sem:
+                try:
+                    got = await grade_subjective(provider, [it], timeout)
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(str(exc)[:120])
+                    got = {}
+                if it["id"] in got:
+                    graded[it["id"]] = got[it["id"]]
+                done += 1
+                self._step(f"{label}（{done} / {len(pending)}）")
+
+        await asyncio.gather(*(one(it) for it in pending))
+        left = [it for it in pending if it["id"] not in graded]
+        if left:
+            done = 0
+            label = "没批成的再批一次"
+            pending = left
+            await asyncio.gather(*(one(it) for it in left))
+        failed = [it for it in left if it["id"] not in graded]
+        error = f"有 {len(failed)} 道没批成：{errors[-1] if errors else '模型没按格式回答'}" if failed else ""
+        if error:
+            self.job["error"] = error
+        return graded, error
+
+    @staticmethod
+    def _report(s: dict, error: str = "", again: bool = False) -> str:
+        counts = {"对": 0, "部分对": 0, "错": 0, "未批改": 0}
+        for q in s["questions"]:
+            v = (s["results"].get(q["id"]) or {}).get("verdict", "未批改")
+            counts[v if v in counts else "未批改"] += 1
+        score = s.get("score") or 0
+        score = int(score) if float(score).is_integer() else round(score, 1)
+        parts = [f"对 {counts['对']} 道", f"部分对 {counts['部分对']} 道", f"错 {counts['错']} 道"]
+        if counts["未批改"]:
+            parts.append(f"没批成 {counts['未批改']} 道，可以在页面上点重新批改")
+        head = f"kp 错题本：第 {s['id']} 套{'重新' if again else ''}批改好了，{score} / {len(s['questions'])} 分。"
+        tail = "\n去 AstrBot 后台的 kp 错题本页面看每道题的批改，想细问哪道就点那道题的“问小乙”。"
+        return head + "\n" + "，".join(parts) + "。" + (f"\n{error}" if error else "") + tail
 
     @staticmethod
     def _score(s: dict) -> None:
@@ -271,7 +339,7 @@ class QuizService:
             "total": len(s.get("questions", [])), "score": s.get("score"),
         } for s in reversed(self.store.all_sets())]
         return {"cards": len(self.store.cards()), "records": log_n, "pending": max(log_n - st["cursor"], 0),
-                "sets": sets, "job": self.job}
+                "notes": len(self.store.notebook()), "sets": sets, "job": self.job}
 
     def public_set(self, sid: int) -> dict | None:
         self._rescue_stuck()
@@ -284,6 +352,8 @@ class QuizService:
                 hidden.append({k: v for k, v in q.items() if k not in ("answer", "explanation")})
             return {**s, "questions": hidden, "answers": {}, "results": {}}
         cards = {c["id"]: c.get("topic", "") for c in self.store.cards()}
+        notes = self.store.note_keys()
         for q in s["questions"]:
             q["card_topics"] = [cards[c] for c in q.get("cards", []) if c in cards]
+            q["in_notebook"] = self.store.note_key(sid, q["id"]) in notes
         return s

@@ -301,7 +301,10 @@ async def grade_subjective(provider: Any, items: list[dict], timeout: int) -> di
         lines = [f"【{it['id']}，{TYPE_NAMES[it['type']]}】", f"题目：{it['stem']}"]
         if it.get("chart"):
             lines.append(f"盘：{it['chart']}")
-        lines += [f"参考答案：{it['answer']}", f"解析：{it.get('explanation', '')}", f"用户的回答：{it['user']}"]
+        lines += [f"参考答案：{it['answer']}", f"解析：{it.get('explanation', '')}"]
+        if it.get("points"):
+            lines.append("这道题考的易错点：\n" + "\n".join(f"- {p}" for p in it["points"]))
+        lines.append(f"用户的回答：{it['user']}")
         blocks.append("\n".join(lines))
     data = await ask_json(provider, GRADE_TASK + "\n\n" + "\n\n".join(blocks), timeout)
     out = {}

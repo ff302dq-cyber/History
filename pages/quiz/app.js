@@ -14,6 +14,7 @@ const state = {
   tab: "sets",
   overview: null,
   cards: null,
+  notes: null,
   set: null,
   index: 0,
   answers: {},
@@ -122,6 +123,8 @@ const api = {
   regrade: (id) => bridge.apiPost(`quiz/sets/${id}/regrade`, {}),
   cards: () => bridge.apiGet("quiz/cards"),
   deleteCard: (id) => bridge.apiPost(`quiz/cards/${id}/delete`, {}),
+  ask: (sid, qid) => bridge.apiPost(`quiz/sets/${sid}/ask/${qid}`, {}),
+  notebook: () => bridge.apiGet("quiz/notebook"),
 };
 
 // ---------- 轮询后台任务 ----------
@@ -196,49 +199,97 @@ async function refreshHome() {
     app.innerHTML = `<p class="empty">打不开错题本：${esc(errText(err))}</p>`;
     return;
   }
-  if (state.tab === "cards") {
-    try {
-      state.cards = (await api.cards()).cards || [];
-    } catch (err) {
-      toast(errText(err));
-    }
-  }
+  await loadTabData();
   renderHome();
   if (state.overview.job && state.overview.job.running && !state.pollTimer) startPolling();
 }
 
 function renderHome() {
   state.view = "home";
-  const o = state.overview || { cards: 0, records: 0, pending: 0, sets: [], job: {} };
+  const o = state.overview || { cards: 0, records: 0, pending: 0, notes: 0, sets: [], job: {} };
   const running = o.job && o.job.running;
-  const pending = o.pending ? `<span class="stat"><b>${o.pending}</b>条待整理</span>` : "";
+  const tab = (key, name) => `<button data-tab="${key}" class="${state.tab === key ? "on" : ""}">${name}</button>`;
   app.innerHTML = `
     <section class="hero">
       <h1>kp 错题本</h1>
+      <p>出题、批改、小乙的讲解都会发到 QQ 小窗</p>
       <div class="stats">
-        <span class="stat"><b>${o.cards}</b>个易错点</span>
-        <span class="stat"><b>${o.records}</b>条看盘记录</span>
-        ${pending}
+        <span class="stat"><b>${o.cards}</b>易错点</span>
+        <span class="stat"><b>${o.notes || 0}</b>错题本</span>
+        <span class="stat"><b>${o.records}</b>看盘记录</span>
+        <span class="stat"><b>${o.pending}</b>待整理</span>
       </div>
     </section>
     <button class="big-btn" id="gen" ${running ? "disabled" : ""}>出一套新题</button>
     ${jobHtml(o.job)}
-    <div class="tabs">
-      <button data-tab="sets" class="${state.tab === "sets" ? "on" : ""}">套题</button>
-      <button data-tab="cards" class="${state.tab === "cards" ? "on" : ""}">易错点</button>
-    </div>
-    <div class="list" id="list">${state.tab === "sets" ? setsHtml(o.sets) : cardsHtml(state.cards)}</div>
+    <div class="tabs">${tab("sets", "套题")}${tab("notes", "错题本")}${tab("cards", "易错点")}</div>
+    <div class="list" id="list">${listHtml()}</div>
   `;
   document.getElementById("gen").onclick = generate;
   app.querySelectorAll("[data-tab]").forEach((b) => {
     b.onclick = async () => {
       state.tab = b.dataset.tab;
-      if (state.tab === "cards") state.cards = null;
+      state.cards = null;
+      state.notes = null;
       renderHome();
-      if (state.tab === "cards") await loadCards();
+      await loadTabData();
+      if (state.view === "home") {
+        document.getElementById("list").innerHTML = listHtml();
+        bindList();
+      }
     };
   });
   bindList();
+}
+
+function listHtml() {
+  if (state.tab === "cards") return cardsHtml(state.cards);
+  if (state.tab === "notes") return notesHtml(state.notes);
+  return setsHtml((state.overview || {}).sets);
+}
+
+async function loadTabData() {
+  try {
+    if (state.tab === "cards") state.cards = (await api.cards()).cards || [];
+    if (state.tab === "notes") state.notes = (await api.notebook()).notes || [];
+  } catch (err) {
+    if (state.tab === "cards") state.cards = [];
+    if (state.tab === "notes") state.notes = [];
+    toast(errText(err));
+  }
+}
+
+function notesHtml(notes) {
+  if (notes === null || notes === undefined) return `<p class="loading">正在打开错题本……</p>`;
+  if (!notes.length) {
+    return `<p class="empty">错题本还是空的。<br>交卷以后，在想弄明白的题下面点“问小乙”，这道题就会进错题本。</p>`;
+  }
+  return notes
+    .map((n) => {
+      const q = { type: n.type, options: n.options || [] };
+      const mine = fmtAnswer(q, n.user_answer);
+      const vc = verdictClass(n.verdict);
+      const options = n.type === "choice" ? `<div class="row pre">${q.options.map((o, k) => `${LETTERS[k]}. ${esc(o)}`).join("\n")}</div>` : "";
+      const topics = (n.card_topics || []).filter(Boolean);
+      const xiaoyi = (n.xiaoyi || []).map((t) => `<div class="xiaoyi-node pre">${esc(t)}</div>`).join("");
+      return `<div class="card">
+        <div class="q-head">
+          <span class="q-no">第 ${n.set_id} 套 第 ${n.no} 题</span>
+          <span class="chip type">${TYPE_NAMES[n.type] || n.type}</span>
+          ${n.verdict ? `<span class="chip ${vc}">${esc(n.verdict)}</span>` : ""}
+        </div>
+        <div class="sub">${fmtTime(n.set_created)} 的卷子</div>
+        <div class="stem pre">${esc(n.stem)}</div>
+        ${chartHtml(n.chart)}
+        ${options}
+        <div class="answer-box mine ${vc}"><span class="label">你的答案</span><span class="pre">${mine ? esc(mine) : "没作答"}</span></div>
+        <div class="answer-box"><span class="label">参考答案</span><span class="pre">${esc(fmtAnswer(q, n.answer))}</span></div>
+        ${n.explanation ? `<div class="answer-box"><span class="label">解析</span><span class="pre">${esc(n.explanation)}</span></div>` : ""}
+        ${topics.length ? `<div class="row"><span class="label">考点</span>${topics.map(esc).join("；")}</div>` : ""}
+        <details class="xiaoyi"><summary>小乙的讲解</summary>${xiaoyi}</details>
+      </div>`;
+    })
+    .join("");
 }
 
 function setsHtml(sets) {
@@ -251,7 +302,7 @@ function setsHtml(sets) {
       if (s.status === "new") chip = `<span class="chip new">没做</span>`;
       else if (s.status === "grading") chip = `<span class="chip grading">批改中</span>`;
       else chip = `<span class="chip done">${fmtScore(s.score)} / ${s.total}</span>`;
-      return `<button class="set-item" data-set="${s.id}">
+      return `<button class="set-item status-${s.status}" data-set="${s.id}">
         <span><span class="title">第 ${s.id} 套</span><br><span class="sub">${fmtTime(s.created)}　${s.total} 道题</span></span>
         ${chip}
       </button>`;
@@ -266,7 +317,7 @@ function cardsHtml(cards) {
     .map(
       (c) => `<div class="card">
         <h3>${esc(c.topic)}</h3>
-        <div>
+        <div class="chips">
           <span class="chip type">对话里出现 ${c.seen || 1} 次</span>
           <span class="chip ${c.quiz_wrong ? "wrong" : "gray"}">做题 对 ${c.quiz_right || 0} 错 ${c.quiz_wrong || 0}</span>
         </div>
@@ -283,19 +334,6 @@ function cardsHtml(cards) {
 function bindList() {
   app.querySelectorAll("[data-set]").forEach((b) => (b.onclick = () => openSet(Number(b.dataset.set))));
   app.querySelectorAll("[data-del]").forEach((b) => (b.onclick = () => deleteCard(b.dataset.del)));
-}
-
-async function loadCards() {
-  try {
-    state.cards = (await api.cards()).cards || [];
-  } catch (err) {
-    state.cards = [];
-    toast(errText(err));
-  }
-  if (state.view === "home" && state.tab === "cards") {
-    document.getElementById("list").innerHTML = cardsHtml(state.cards);
-    bindList();
-  }
 }
 
 async function deleteCard(id) {
@@ -319,6 +357,7 @@ async function generate() {
     const res = await api.generate();
     if (state.overview) state.overview.job = res.job;
     updateJobBox(res.job);
+    toast("开始出题了，出好了会发 QQ 小窗");
     startPolling();
   } catch (err) {
     toast(errText(err));
@@ -500,7 +539,7 @@ function renderGrading(step) {
   app.innerHTML = `
     <div class="topbar"><button class="back" id="back">返回</button><span class="sub">第 ${state.set.id} 套</span></div>
     <div class="job"><div class="spinner"></div><div><b>交卷成功</b><br><span class="sub" id="grade-step">${esc(step || "正在批改主观题")}</span></div></div>
-    <p class="empty">判断题和选择题已经批好了，改错题和看盘题交给模型批，一般几十秒。<br>可以先返回，批好了在列表里能看到分数。</p>
+    <p class="empty">判断题和选择题已经批好了，改错题和看盘题每道单独交给模型批。<br>全部批完会一起发 QQ 小窗通知你，可以先返回接着干别的。</p>
   `;
   document.getElementById("back").onclick = backHome;
 }
@@ -538,6 +577,10 @@ function renderResult() {
         ${r.comment && r.comment !== "没作答" ? `<div class="answer-box"><span class="label">批改意见</span><span class="pre">${esc(r.comment)}</span></div>` : ""}
         ${q.explanation ? `<div class="answer-box"><span class="label">解析</span><span class="pre">${esc(q.explanation)}</span></div>` : ""}
         ${topics.length ? `<div class="row"><span class="label">考点</span>${topics.map(esc).join("；")}</div>` : ""}
+        <div class="card-actions">
+          ${q.in_notebook ? `<span class="chip type">已进错题本</span>` : ""}
+          <button class="ask-btn ${q.in_notebook ? "asked" : ""}" data-ask="${esc(q.id)}">问小乙</button>
+        </div>
       </div>`;
     })
     .join("");
@@ -568,12 +611,39 @@ function renderResult() {
       }
     };
   }
+  app.querySelectorAll("[data-ask]").forEach((b) => (b.onclick = () => askXiaoyi(b)));
   document.getElementById("again").onclick = async () => {
     state.set = null;
     state.tab = "sets";
     await refreshHome();
     await generate();
   };
+}
+
+async function askXiaoyi(btn) {
+  const s = state.set;
+  const q = s.questions.find((x) => x.id === btn.dataset.ask);
+  if (!q) return;
+  if (q.in_notebook) {
+    toast("这道题已经进入错题本啦");
+    return;
+  }
+  btn.disabled = true;
+  try {
+    const res = await api.ask(s.id, q.id);
+    toast(res.message || "已经去问小乙了");
+    if (res.state === "exists") {
+      q.in_notebook = true;
+      renderResult();
+      return;
+    }
+    btn.textContent = "小乙在讲了";
+    btn.classList.add("asked");
+  } catch (err) {
+    toast(errText(err));
+  } finally {
+    btn.disabled = false;
+  }
 }
 
 // ---------- 启动 ----------

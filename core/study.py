@@ -3,6 +3,7 @@
 - log.jsonl：学习记录。kp 的每一问每一答都追加一行，不受 kpclear 和历史轮数影响，只给出题用。
 - cards.json：易错点卡片。
 - sets/<编号>.json：一套套的题。
+- notebook.json：错题本。点过“问小乙”的题连同小乙的讲解存在这里。
 - state.json：整理到学习记录第几条、编号计数、旧历史是否已导入。
 """
 
@@ -47,6 +48,7 @@ class StudyStore:
         self.log_path = self.root / "log.jsonl"
         self.cards_path = self.root / "cards.json"
         self.state_path = self.root / "state.json"
+        self.notebook_path = self.root / "notebook.json"
 
     # ---------- 状态 ----------
     def state(self) -> dict:
@@ -140,3 +142,20 @@ class StudyStore:
             if isinstance(data, dict) and "id" in data:
                 out.append(data)
         return out
+
+    # ---------- 错题本 ----------
+    @staticmethod
+    def note_key(sid: int, qid: str) -> str:
+        return f"{int(sid)}-{qid}"
+
+    def notebook(self) -> list[dict]:
+        data = _read_json(self.notebook_path, [])
+        return [n for n in data if isinstance(n, dict) and n.get("key")] if isinstance(data, list) else []
+
+    def note_keys(self) -> set[str]:
+        return {n["key"] for n in self.notebook()}
+
+    def add_note(self, entry: dict) -> None:
+        notes = [n for n in self.notebook() if n.get("key") != entry["key"]]
+        notes.append(entry)
+        _write_json(self.notebook_path, notes)

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import re
+import time
+from types import SimpleNamespace
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -13,16 +15,17 @@ from astrbot.api.web import error_response, json_response, request
 
 from .core.charting import ChartError
 from .core.facts import DEFAULT_FACT_PROMPT, chart_facts
-from .core.forward import bot_nickname, send_forward, send_text
+from .core.forward import bot_nickname, forward_to, nickname_of, self_id_of, send_forward, send_text, text_to
 from .core.history import HistoryStore
 from .core.llm import KpError, run_chat
+from .core.quiz import TYPE_NAMES
 from .core.quiz_service import QuizService
 from .core.render import to_nodes
 from .core.search import WebSearcher
 from .core.study import StudyStore
 
 PLUGIN_NAME = "astrbot_plugin_kp"
-VERSION = "2.0"
+VERSION = "2.1"
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 # 比消息合并插件（200000）等所有已知插件都高，保证最先拿到 kp 消息
 KP_PRIORITY = 1_000_000_000
@@ -33,6 +36,10 @@ DEFAULT_QUXIANG_PROMPT = "取象要从盘里推出来，再落到现实里。\n-
 CLEAR_WORDS = {"clear", "清空"}
 # kpquiz（kp quiz 也行）和 kp 出题：整理易错点再出一套题，题在 AstrBot 后台的 kp 页面里做
 QUIZ_WORDS = {"quiz", "出题"}
+LETTERS = "ABCDE"
+ASK_TASK = """【问小乙】这是我在 kp 错题本里做过的一道题，帮我把它讲透。
+请讲清楚：这道题考的是什么；正确的思路一步一步怎么走，每一步落在盘里或规则里的哪一处；我的答案对在哪、错在哪（答对了也说说还能想得更深的地方）；以后遇到类似的情况怎么判断，容易和什么搞混。
+参考答案和出题时的解析是模型写的，如果你认为它们本身有错，直接指出来，按你认为对的讲。"""
 
 
 class KpTrigger(filter.CustomFilter):
@@ -69,6 +76,7 @@ class KpPlugin(Star):
         self._nick_cache: dict[str, str] = {}
         self.study: StudyStore | None = None
         self.quiz: QuizService | None = None
+        self._asking: dict[str, asyncio.Task] = {}
         KpTrigger.plugin = self
         self._register_web()
 
@@ -87,7 +95,7 @@ class KpPlugin(Star):
                 logger.info(f"[kp] 错题本：已把现有 kp 历史里的 {n} 轮对话导进学习记录")
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"[kp] 错题本：导入旧历史失败：{type(exc).__name__}: {exc}")
-        self.quiz = QuizService(self.study, self._quiz_provider, self._int)
+        self.quiz = QuizService(self.study, self._quiz_provider, self._int, self._notify_text)
         logger.info(f"[kp] 已加载，白名单 {len(self._whitelist())} 个，数据目录 {data_dir}")
 
     async def terminate(self):
@@ -95,6 +103,8 @@ class KpPlugin(Star):
             KpTrigger.plugin = None
         if self.quiz and self.quiz.busy() and self.quiz._task:
             self.quiz._task.cancel()
+        for task in self._asking.values():
+            task.cancel()
 
     # ---------- 配置 ----------
     def _whitelist(self) -> set[str]:
@@ -130,6 +140,7 @@ class KpPlugin(Star):
         if question is None:
             return
         uid = str(event.get_sender_id())
+        self._remember_target(event)
 
         if question.lower() in CLEAR_WORDS:
             self.history.clear(uid)
@@ -149,10 +160,7 @@ class KpPlugin(Star):
             await self._say(event, "kp 错题本还没准备好，稍后再试。")
             return
 
-        async def notify(text: str) -> None:
-            await self._say(event, text)
-
-        reason = self.quiz.start_generate(notify)
+        reason = self.quiz.start_generate()
         if reason:
             await self._say(event, f"kp 出题：{reason}")
         else:
@@ -288,6 +296,192 @@ class KpPlugin(Star):
             self._nick_cache[self_id] = await bot_nickname(event)
         return self._nick_cache[self_id] or self_id or "kp"
 
+    # ---------- QQ 小窗通知（错题本的出题、批改、问小乙都从这里发） ----------
+    def _remember_target(self, event: AstrMessageEvent) -> None:
+        """记下最近一次用 kp 的是谁、走的哪个 QQ 机器人，网页上的操作就往这里发通知"""
+        if self.study is None:
+            return
+        try:
+            target = {"platform": str(event.get_platform_id() or ""), "uid": str(event.get_sender_id()),
+                      "self_id": str(event.get_self_id() or "")}
+            st = self.study.state()
+            if st.get("notify") != target:
+                st["notify"] = target
+                self.study.save_state(st)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[kp] 没记下通知对象：{type(exc).__name__}: {exc}")
+
+    async def _qq_target(self) -> tuple:
+        """返回（协议端接口, 发给谁, 机器人 QQ 号），找不到时抛 RuntimeError"""
+        saved = (self.study.state().get("notify") if self.study else None) or {}
+        platform = self.context.get_platform_inst(saved["platform"]) if saved.get("platform") else None
+        if platform is None:
+            for inst in getattr(self.context.platform_manager, "platform_insts", []):
+                if getattr(inst.meta(), "name", "") == "aiocqhttp":
+                    platform = inst
+                    break
+        if platform is None or not hasattr(platform, "get_client"):
+            raise RuntimeError("找不到 QQ 机器人（aiocqhttp）")
+        api = platform.get_client().api
+        uid = saved.get("uid") or next(iter(self._whitelist_list()), "")
+        if not uid:
+            raise RuntimeError("不知道该发给谁：白名单是空的")
+        self_id = saved.get("self_id") or await self_id_of(api)
+        return api, uid, self_id
+
+    def _whitelist_list(self) -> list[str]:
+        raw = self.config.get("whitelist", ["2913391415"])
+        if isinstance(raw, str):
+            raw = re.split(r"[\s,，]+", raw)
+        return [str(x).strip() for x in (raw or []) if str(x).strip()]
+
+    async def _notify_text(self, text: str) -> None:
+        api, uid, _ = await self._qq_target()
+        await text_to(api, uid, text)
+
+    async def _notify_forward(self, texts: list[str]) -> None:
+        api, uid, self_id = await self._qq_target()
+        name = str(self.config.get("node_name", "") or "").strip()
+        if not name:
+            if not self._nick_cache.get(self_id):
+                self._nick_cache[self_id] = await nickname_of(api)
+            name = self._nick_cache[self_id] or self_id or "kp"
+        await forward_to(api, uid, self_id, texts, name)
+
+    # ---------- 问小乙：讲一道题，讲解发 QQ 小窗，这道题进错题本 ----------
+    def start_ask(self, sid: int, qid: str) -> tuple[str, str]:
+        """返回（状态, 给页面看的话）。状态：started / exists / pending / error"""
+        s = self.study.get_set(sid) if self.study else None
+        if not s:
+            return "error", "没有这套题"
+        if s.get("status") != "done":
+            return "error", "交卷批改完才能问小乙"
+        idx = next((i for i, q in enumerate(s["questions"]) if q["id"] == qid), None)
+        if idx is None:
+            return "error", "没有这道题"
+        key = self.study.note_key(sid, qid)
+        if key in self.study.note_keys():
+            return "exists", "这道题已经进入错题本啦"
+        if key in self._asking and not self._asking[key].done():
+            return "pending", "小乙正在讲这道题，讲好了发到 QQ 小窗"
+        task = asyncio.create_task(self._ask(s, idx))
+        self._asking[key] = task
+        task.add_done_callback(lambda _t, k=key: self._asking.pop(k, None))
+        return "started", "已经去问小乙了，讲解会发到 QQ 小窗"
+
+    async def _ask(self, s: dict, idx: int) -> None:
+        q = s["questions"][idx]
+        r = (s.get("results") or {}).get(q["id"]) or {}
+        mine = self._fmt_answer(q, (s.get("answers") or {}).get(q["id"]))
+        title = f"第 {s['id']} 套（{self._fmt_day(s.get('created'))}）第 {idx + 1} 题，{TYPE_NAMES.get(q['type'], q['type'])}"
+        try:
+            text, recap = await self._ask_model(q, r, mine)
+            nodes = to_nodes(text, self._int("node_max_chars", 3000))
+            if not nodes:
+                raise KpError("模型的讲解整理后是空的")
+            cards = {c["id"]: c for c in self.study.cards()}
+            self.study.add_note({
+                "key": self.study.note_key(s["id"], q["id"]), "set_id": s["id"], "qid": q["id"], "no": idx + 1,
+                "set_created": s.get("created", 0), "type": q["type"], "stem": q.get("stem", ""),
+                "chart": q.get("chart", ""), "options": q.get("options", []), "answer": q.get("answer"),
+                "explanation": q.get("explanation", ""), "user_answer": (s.get("answers") or {}).get(q["id"]),
+                "verdict": r.get("verdict", ""), "comment": r.get("comment", ""),
+                "card_topics": [cards[c].get("topic", "") for c in q.get("cards", []) if c in cards],
+                "xiaoyi": nodes, "created": int(time.time()),
+            })
+        except Exception as exc:  # noqa: BLE001
+            logger.error(f"[kp] 问小乙失败：{type(exc).__name__}: {exc}", exc_info=not isinstance(exc, KpError))
+            reason = "模型超时了" if isinstance(exc, asyncio.TimeoutError) else str(exc)[:150]
+            await self._safe_notify(f"kp 错题本：问小乙没成功（{title}）。{reason}\n可以在页面上再点一次。")
+            return
+        head = f"kp 错题本｜{title}\n\n{recap}"
+        try:
+            await self._notify_forward([head] + nodes)
+        except Exception as exc:  # noqa: BLE001
+            logger.error(f"[kp] 问小乙的讲解没发出去：{type(exc).__name__}: {exc}")
+            await self._safe_notify(f"kp 错题本：{title}的讲解已经存进错题本，但合并转发没发出去（{str(exc)[:100]}），去页面的错题本里看。")
+
+    async def _safe_notify(self, text: str) -> None:
+        try:
+            await self._notify_text(text)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[kp] 通知没发出去：{type(exc).__name__}: {exc}")
+
+    async def _ask_model(self, q: dict, r: dict, mine: str) -> tuple[str, str]:
+        """返回（小乙的讲解, 发在最前面的题目回顾）"""
+        recap = [f"题目：{q.get('stem', '')}"]
+        if q.get("chart"):
+            recap.append(f"盘：{q['chart']}")
+        if q["type"] == "choice":
+            recap += [f"{LETTERS[i]}. {o}" for i, o in enumerate(q.get("options", []))]
+        recap += [f"你的答案：{mine or '没作答'}", f"参考答案：{self._fmt_answer(q, q.get('answer'))}"]
+        verdict = r.get("verdict", "")
+        recap.append(f"批改：{verdict}" + (f"，{r['comment']}" if r.get("comment") and r.get("comment") != "没作答" else ""))
+        recap_text = "\n".join(recap)
+
+        cards = {c["id"]: c for c in self.study.cards()}
+        points = [cards[c] for c in q.get("cards", []) if c in cards]
+        prompt = ASK_TASK + "\n\n" + recap_text.replace("你的答案：", "我的答案：", 1)
+        if q.get("explanation"):
+            prompt += f"\n出题时的解析：{q['explanation']}"
+        if points:
+            prompt += "\n\n这道题考的易错点（从我以前看盘的对话里整理的）：\n" + "\n".join(
+                f"- {c.get('topic', '')}：我当时说“{c.get('wrong', '')}”，正确的是“{c.get('right', '')}”" for c in points)
+
+        # 看盘题把这张盘的事实包也带上，跟平时 kp 看盘一样
+        if q.get("chart") and bool(self.config.get("facts_enabled", True)):
+            parts = q["chart"].split()
+            if len(parts) == 5:
+                school = str(self.config.get("facts_school", "盲派") or "盲派")
+                school = school if school in ("盲派", "子平") else "盲派"
+                now = datetime.now(SHANGHAI)
+                try:
+                    facts = await chart_facts(" ".join(parts[:4]) + (" 男" if parts[4] == "乾造" else " 女"), school,
+                                              now.year, now.month,
+                                              str(self.config.get("fact_prompt", DEFAULT_FACT_PROMPT) or ""))
+                    if facts:
+                        prompt += f"\n\n{facts.block}"
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(f"[kp] 问小乙：事实包没算出来：{type(exc).__name__}: {exc}")
+
+        pid = str(self.config.get("provider_id", "") or "").strip()
+        provider = self.context.get_provider_by_id(pid) if pid else None
+        if provider is None or not hasattr(provider, "text_chat"):
+            raise KpError("插件配置里还没选 kp 专用模型")
+        saved = self.study.state().get("notify") or {}
+        fake_event = SimpleNamespace(unified_msg_origin=f"{saved.get('platform') or 'aiocqhttp'}:FriendMessage:{saved.get('uid', '')}")
+        searcher = None
+        if bool(self.config.get("search_enabled", True)):
+            searcher = WebSearcher(self.context, str(self.config.get("tavily_key", "") or ""))
+            try:
+                if not searcher.source(fake_event):
+                    searcher = None
+            except Exception:  # noqa: BLE001
+                searcher = None
+        text = await asyncio.wait_for(
+            run_chat(provider=provider, event=fake_event, system_prompt=self._system_prompt(), contexts=[],
+                     question=prompt, image_urls=[], searcher=searcher,
+                     max_tool_rounds=self._int("max_tool_rounds", 5)),
+            timeout=max(self._int("timeout", 300), 10),
+        )
+        return text, recap_text
+
+    @staticmethod
+    def _fmt_answer(q: dict, v) -> str:
+        if q["type"] == "judge":
+            return ("对" if v else "错") if isinstance(v, bool) else ""
+        if q["type"] == "choice":
+            opts = q.get("options", [])
+            return f"{LETTERS[v]}. {opts[v]}" if isinstance(v, int) and not isinstance(v, bool) and 0 <= v < len(opts) else ""
+        return str(v or "")
+
+    @staticmethod
+    def _fmt_day(ts) -> str:
+        if not ts:
+            return "日期不详"
+        d = datetime.fromtimestamp(int(ts), SHANGHAI)
+        return f"{d.month}月{d.day}日"
+
     def _quiz_provider(self):
         pid = str(self.config.get("quiz_provider_id", "") or "").strip()
         pid = pid or str(self.config.get("provider_id", "") or "").strip()
@@ -305,6 +499,8 @@ class KpPlugin(Star):
             ("/sets/<sid>/regrade", self.web_regrade, ["POST"], "kp 错题本：重新批改"),
             ("/cards", self.web_cards, ["GET"], "kp 错题本：易错点"),
             ("/cards/<cid>/delete", self.web_card_delete, ["POST"], "kp 错题本：删掉一条易错点"),
+            ("/sets/<sid>/ask/<qid>", self.web_ask, ["POST"], "kp 错题本：问小乙"),
+            ("/notebook", self.web_notebook, ["GET"], "kp 错题本：错题本"),
         ]
         try:
             for path, handler, methods, desc in routes:
@@ -358,6 +554,21 @@ class KpPlugin(Star):
         cards = sorted(self.study.cards(), key=lambda c: (-(int(c.get("quiz_wrong", 0)) + int(c.get("seen", 1))),
                                                            -int(c.get("last_seen", 0))))
         return json_response({"cards": cards})
+
+    async def web_ask(self, sid: str, qid: str):
+        n = self._sid(sid)
+        if self.study is None or n is None:
+            return error_response("没有这套题", status_code=404)
+        status, message = self.start_ask(n, str(qid))
+        if status == "error":
+            return error_response(message, status_code=409)
+        return json_response({"state": status, "message": message})
+
+    async def web_notebook(self):
+        if self.study is None:
+            return error_response("插件还没初始化好", status_code=503)
+        notes = sorted(self.study.notebook(), key=lambda x: -int(x.get("created", 0)))
+        return json_response({"notes": notes})
 
     async def web_card_delete(self, cid: str):
         if self.study is None or not self.study.delete_card(str(cid)):
