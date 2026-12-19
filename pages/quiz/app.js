@@ -124,15 +124,14 @@ function shishen(day, x) {
 }
 
 // 一柱：柱名、天干十神、天干、地支、藏干和藏干十神
-function pillarHtml(gz, day, label, sub, cls, isDay) {
+function pillarHtml(gz, day, label, cls, dayName) {
   const hidden = (HIDDEN[gz[1]] || "")
     .split("")
     .map((h) => `<span class="cang">${gzChar(h)}<i>${shishen(day, h)}</i></span>`)
     .join("");
   return `<div class="pillar ${cls || ""}">
     <small>${esc(label)}</small>
-    ${sub ? `<small class="pillar-sub">${esc(sub)}</small>` : ""}
-    <span class="ss">${isDay ? "日主" : shishen(day, gz[0])}</span>
+    <span class="ss">${dayName || shishen(day, gz[0])}</span>
     <span class="gz">${gzChar(gz[0])}</span>
     <span class="gz">${gzChar(gz[1])}</span>
     <span class="cangs">${hidden}</span>
@@ -158,14 +157,14 @@ function chartHtml(chart, info, sel = -1, keep = -1) {
   const chosen = sel >= 0 && dayun[sel] && dayun[sel].gz && dayun[sel].gz.length === 2 ? dayun[sel] : null;
   const cols = (chosen ? 5 : 4);
   let cells = chosen
-    ? pillarHtml(chosen.gz, day, "大运", chosen.year ? `${chosen.year}起` : "\u00a0", "yun-col", false)
+    ? pillarHtml(chosen.gz, day, "大运", "yun-col", "")
     : "";
-  // 有大运那一栏时，四柱也占一行同样高的空行，干支才对得齐
-  const pad = chosen ? "\u00a0" : "";
-  cells += pillars.map((p, i) => pillarHtml(p, day, `${PILLAR_NAMES[i]}柱`, pad, i === 2 ? "day" : "", i === 2)).join("");
-  const meta = [sex, info && info.birth, info && info.qiyun].filter(Boolean).map((x) => `<span>${esc(x)}</span>`).join("");
+  const dayName = sex === "坤造" ? "元女" : sex === "乾造" ? "元男" : "日主";
+  cells += pillars.map((p, i) => pillarHtml(p, day, `${PILLAR_NAMES[i]}柱`, i === 2 ? "day" : "", i === 2 ? dayName : "")).join("");
+  const birth = info && info.birth ? info.birth.replace(/\s+/g, "") : "";
+  const meta = [sex, birth, info && info.qiyun].filter(Boolean).map((x) => `<span>${esc(x)}</span>`).join("");
   const strip = dayun.length
-    ? `<div class="dayun"><small class="dayun-label">大运（点一下放进盘里，再点收回）</small><div class="dayun-row">${dayun
+    ? `<div class="dayun"><small class="dayun-label">大运</small><div class="dayun-row">${dayun
         .map(
           (d, i) => `<button type="button" class="yun ${i === sel ? "on" : ""}" data-yun="${i}"><span class="yun-gz">${gzChar(d.gz[0])}${gzChar(d.gz[1])}</span><small>${esc(d.year || "")}</small><small>${esc(d.age || "")}</small></button>`,
         )
