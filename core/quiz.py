@@ -12,10 +12,12 @@ import re
 import time
 from typing import Any
 
+from .quizchart import chart_pack, normalize_chart
 from .render import _fix_chars
 
 COACH_SYSTEM = (
-    "你是用户学八字看盘的陪练教练。流派口径以对话记录里讨论的为准，不要自己换口径。"
+    "你是用户学盲派八字看盘的陪练教练，只用盲派的方法看盘：宾主体用、做功、功神废神、合冲刑穿墓、虚实、取象、应期。"
+    "不混用别的流派，格局、用神、喜忌、身强身弱、调候、扶抑这一套一概不用，也不要提起或评价别的流派。"
     "你只输出一个 JSON 对象，不要任何别的文字，不要代码块标记。"
 )
 
@@ -166,31 +168,51 @@ def pick_cards(cards: list[dict], k: int, now: int) -> list[dict]:
     return picked
 
 
-def type_plan(size: int, has_chart: bool) -> dict[str, int]:
+def type_plan(size: int) -> dict[str, int]:
     judge = max(1, round(size * 0.3))
     choice = max(1, round(size * 0.3))
-    chart = max(1, round(size * 0.2)) if has_chart else 0
+    chart = max(1, round(size * 0.2))
     fix = max(size - judge - choice - chart, 1)
     return {"judge": judge, "choice": choice, "fix": fix, "chart": chart}
 
 
-MAKE_TASK = """请根据下面这些易错点，给用户出一套练习题，专门考这些容易错的地方。
+MAKE_TASK = """请根据下面这些易错点，给用户出一套盲派看盘练习题，专门考这些容易错的地方。
 
-要求：
-- 一共 {size} 道：判断题 {judge} 道、选择题 {choice} 道、改错题 {fix} 道、看盘题 {chart} 道。
-- 每道题都要扣住某个易错点，cards 填它考的易错点编号。换着角度考，别把易错点原句改个字就当题。
-- judge：stem 是一句可以判对错的说法，answer 填 true 或 false。对的错的都要有，别全出错的。
-- choice：单选，options 给 4 个选项（只写内容，不要写 A、B 这些字母），answer 填正确选项的序号，从 0 开始数。干扰项要像真的，最好用用户当时的错误想法当干扰项。
-- fix：stem 写一段两三句的断语，里面藏一到两个错，让用户找出来并改正；answer 写错在哪、应该怎么说。
-- chart：chart 只能从【可用的盘】里原样挑一张，stem 问这张盘上一个具体的判断（比如某组作用怎么读、某步运的应期），答案要能从盘上推出来；answer 写参考答案的要点。
-- 每道题都写 explanation：为什么，点出容易错在哪。
-- 不要和【最近出过的题】重复。
+【题量】一共 {size} 道：判断题 {judge} 道（其中答案为“对”的 {judge_true} 道）、选择题 {choice} 道、改错题 {fix} 道、看盘题 {chart} 道。
 
-只输出：{{"questions": [{{"type": "judge", "stem": "", "answer": true, "explanation": "", "cards": ["c1"]}}, {{"type": "choice", "stem": "", "options": ["", "", "", ""], "answer": 0, "explanation": "", "cards": []}}, {{"type": "fix", "stem": "", "answer": "", "explanation": "", "cards": []}}, {{"type": "chart", "chart": "", "stem": "", "answer": "", "explanation": "", "cards": []}}]}}"""
+【每道题都配一张具体的盘】
+- chart 写四柱加乾造或坤造，比如“辛巳 庚寅 戊申 壬子 坤造”。
+- 盘可以从【看过的盘】里原样拿，可以改动其中一两柱，也可以自己编一张正好能考到这个易错点的盘。月干按五虎遁、时干按五鼠遁排对。
+- 尽量一道题一张盘，同一张盘最多用两次。
+- 题里说到的组合、十神、干支，盘上必须真的有。
+
+【题干要中性，不能替用户看盘】
+- 题干只写客观信息：这张盘、问哪方面（性格、事业、财、婚姻、六亲、某步运、某个流年）、要判断或回答什么。
+- 不要在题干里分析这张盘：不写满盘、压倒性、极微、无根、有力无力、成局、做功好坏、某十神旺不旺这类描述，也不要罗列对答案有利或不利的条件。这些要用户自己从盘上看出来。
+- 判断题：给一条针对这张盘的具体断语，只说结论（比如“这个人适合自己开店做生意”“这步运婚姻有变动”），不附理由，不附限定条件。对的断语和错的断语在语气、长度、肯定程度上看不出差别；不要用“只要……就……”“即便……也……”“一定”“必然”这类一看就是陷阱的说法。
+- 选择题：问一个具体问题，给 4 个针对这张盘的说法，长短和语气相近，正确项不要比别的更长更细，不要出“以上都对”“以上都不对”。干扰项最好用用户当时的错误想法。options 只写内容，不写字母；answer 填正确项的序号，从 0 开始。
+- 改错题：给一段针对这张盘的两三句断语，里面藏一到两处错。错处要和正常断语一样自然，不要靠别扭的措辞暴露；answer 写错在哪、应该怎么说。
+- 看盘题：问这张盘上一个具体的判断（某组作用怎么读、某件事怎么取象、某步运或某个流年应什么事），answer 写参考答案的要点。
+
+【其他】
+- 每道题都扣住某个易错点，cards 填它考的易错点编号。换着角度考，别把易错点原句改几个字就当题。
+- 每道题都写 explanation：结合这张盘说为什么，点出容易错在哪。explanation 里提到选项时直接说内容，不要用 A、B、C、D 指代（选项顺序会打乱）。
+- 不要和【最近出过的题】【这套已经出好的题】重复。
+
+只输出：{{"questions": [{{"type": "judge", "chart": "", "stem": "", "answer": true, "explanation": "", "cards": ["c1"]}}, {{"type": "choice", "chart": "", "stem": "", "options": ["", "", "", ""], "answer": 0, "explanation": "", "cards": []}}, {{"type": "fix", "chart": "", "stem": "", "answer": "", "explanation": "", "cards": []}}, {{"type": "chart", "chart": "", "stem": "", "answer": "", "explanation": "", "cards": []}}]}}"""
 
 
-def _norm_chart(s: str) -> str:
-    return re.sub(r"\s+", " ", str(s or "")).strip()
+REVIEW_TASK = """下面是一道给用户练盲派看盘的题，后面附着这张盘的事实包（十神、藏干、旬空、大运流年、交运时间都是代码算好的，以它为准）。请审这道题，查出问题就直接改好：
+1. 题里提到的干支、十神、组合、大运流年，盘上是不是真的有，和事实包对不对得上。
+2. 按盲派的看法，参考答案对不对；判断题的对错、选择题的正确项，是不是唯一站得住的那个。答案不对就改答案或改题。
+3. 题干是不是中性：有没有替用户分析盘（满盘、压倒性、极微、无根、有力无力、成局、做功好坏、旺不旺这类描述，或者罗列一堆有利不利的条件），有没有“只要……就……”“即便……也……”“一定”这类一看就知道答案的说法。有就删掉或改写，只留客观信息和要判断的内容。选择题的正确项如果比别的明显更长更细，把选项改得长短相近。
+4. 有没有用到别的流派的东西（格局、用神、喜忌、身强身弱、调候、扶抑），有就改成盲派的说法，不要提起别的流派。
+5. explanation 要结合这张盘讲清楚，提到选项时直接说内容，不要用字母指代。
+
+盘不许换。题改好以后站得住就 keep（没改）或 fix（改了）；题本身立不住（盘上没有题里说的东西又改不过来，或者这个考点在这张盘上考不了）就 drop。
+
+只输出：{"action": "keep", "problems": "查出的问题，没有就空着", "question": {"type": "", "chart": "", "stem": "", "options": [], "answer": null, "explanation": "", "cards": []}}
+action 只能是 keep、fix、drop；question 写改好后的完整题目，字段和原题一样，判断题不要 options。"""
 
 
 def _as_bool(v: Any) -> bool | None:
@@ -216,74 +238,166 @@ def _as_index(v: Any, n: int) -> int | None:
     return int(s) if s.isdigit() and int(s) < n else None
 
 
-def validate_questions(raw: Any, card_ids: set[str], charts: list[str]) -> list[dict]:
-    allowed = {_norm_chart(c) for c in charts}
-    out = []
-    for q in raw if isinstance(raw, list) else []:
-        if not isinstance(q, dict) or q.get("type") not in TYPES:
-            continue
-        t = q["type"]
-        item = {
-            "type": t,
-            "stem": clean(q.get("stem")),
-            "explanation": clean(q.get("explanation")),
-            "cards": [c for c in (q.get("cards") or []) if isinstance(c, str) and c in card_ids],
-        }
-        if not item["stem"]:
-            continue
-        if t == "judge":
-            ans = _as_bool(q.get("answer"))
-            if ans is None:
-                continue
-            item["answer"] = ans
-        elif t == "choice":
-            opts = [clean(o) for o in (q.get("options") or []) if clean(o)]
-            ans = _as_index(q.get("answer"), len(opts))
-            if not 3 <= len(opts) <= 5 or ans is None:
-                continue
-            item["options"], item["answer"] = opts, ans
-        else:
-            ans = clean(q.get("answer"))
-            if not ans:
-                continue
-            item["answer"] = ans
-            if t == "chart":
-                chart = _norm_chart(q.get("chart"))
-                if chart not in allowed:
-                    continue  # 盘只能用记录里真实出现过的，模型编的盘可能根本排不出来
-                item["chart"] = chart
-        out.append(item)
+def _clean_question(q: Any, card_ids: set[str]) -> dict | None:
+    """校验一道题的字段，盘只规整写法，排不排得出来另外查"""
+    if not isinstance(q, dict) or q.get("type") not in TYPES:
+        return None
+    t = q["type"]
+    item = {
+        "type": t,
+        "chart": normalize_chart(q.get("chart")),
+        "stem": clean(q.get("stem")),
+        "explanation": clean(q.get("explanation")),
+        "cards": [c for c in (q.get("cards") or []) if isinstance(c, str) and c in card_ids],
+    }
+    if not item["stem"] or not item["chart"]:
+        return None
+    if t == "judge":
+        ans = _as_bool(q.get("answer"))
+        if ans is None:
+            return None
+        item["answer"] = ans
+    elif t == "choice":
+        opts = [clean(o) for o in (q.get("options") or []) if clean(o)]
+        ans = _as_index(q.get("answer"), len(opts))
+        if not 3 <= len(opts) <= 5 or ans is None:
+            return None
+        item["options"], item["answer"] = opts, ans
+    else:
+        ans = clean(q.get("answer"))
+        if not ans:
+            return None
+        item["answer"] = ans
+    return item
+
+
+def validate_questions(raw: Any, card_ids: set[str]) -> list[dict]:
+    out = [q for q in (_clean_question(x, card_ids) for x in (raw if isinstance(raw, list) else [])) if q]
     for i, item in enumerate(out, 1):
         item["id"] = f"q{i}"
     return out
 
 
+def _shuffle_options(q: dict) -> None:
+    """选择题选项顺序打乱，正确项落在哪个位置不带任何暗示"""
+    order = list(range(len(q["options"])))
+    random.shuffle(order)
+    q["options"] = [q["options"][i] for i in order]
+    q["answer"] = order.index(q["answer"])
+
+
+def _question_text(q: dict) -> str:
+    lines = [f"题型：{TYPE_NAMES[q['type']]}（{q['type']}）", f"盘：{q['chart']}", f"题干：{q['stem']}"]
+    if q["type"] == "choice":
+        lines += [f"选项 {i}：{o}" for i, o in enumerate(q["options"])]
+        lines.append(f"正确选项序号：{q['answer']}")
+    elif q["type"] == "judge":
+        lines.append(f"答案：{'对（true）' if q['answer'] else '错（false）'}")
+    else:
+        lines.append(f"参考答案：{q['answer']}")
+    lines += [f"解析：{q.get('explanation', '')}", f"考的易错点编号：{'、'.join(q.get('cards', [])) or '无'}"]
+    return "\n".join(lines)
+
+
+async def review_question(provider: Any, q: dict, facts: str, card_ids: set[str], timeout: int) -> dict | None:
+    """审一道题：对答案、去掉题干里的倾向、去掉别的流派的东西。返回审过的题，立不住返回 None"""
+    prompt = f"{REVIEW_TASK}\n\n【这道题】\n{_question_text(q)}\n\n{facts}"
+    data = None
+    for _ in range(2):
+        try:
+            data = await ask_json(provider, prompt, timeout)
+            break
+        except QuizError:
+            continue
+    if data is None:
+        return q  # 审不成就用原题，总比整题丢掉强
+    action = str(data.get("action", "")).strip().lower()
+    if action == "drop":
+        return None
+    if action == "fix" and isinstance(data.get("question"), dict):
+        fixed = {**data["question"], "type": q["type"], "chart": q["chart"]}
+        if not fixed.get("cards"):
+            fixed["cards"] = q.get("cards", [])
+        got = _clean_question(fixed, card_ids)
+        if got:
+            return got
+    return q
+
+
+def _split_true(n: int) -> int:
+    return n // 2 if n % 2 == 0 else random.choice((n // 2, n // 2 + 1))
+
+
 async def make_questions(provider: Any, cards: list[dict], charts: list[str], recent_stems: list[str],
-                         size: int, timeout: int) -> list[dict]:
-    plan = type_plan(size, bool(charts))
+                         size: int, timeout: int, step: Any = None) -> list[dict]:
+    """出题 -> 每张盘真排一遍 -> 每道题单独审一遍 -> 不够再补出，最多出三轮"""
+    say = step or (lambda _t: None)
+    plan = type_plan(size)
     card_text = "\n".join(
         f"- {c['id']}：{c.get('topic', '')}\n  用户当时：{c.get('wrong', '')}\n  正确：{c.get('right', '')}"
         f"\n  依据：{c.get('basis', '')}" + (f"\n  出自：{c['chart']}" if c.get("chart") else "")
         for c in cards
     )
-    prompt = (
-        MAKE_TASK.format(size=size, **plan)
-        + f"\n\n【易错点】\n{card_text}"
-        + "\n\n【可用的盘】\n" + ("\n".join(f"- {c}" for c in charts) or "（没有，看盘题出 0 道，改成改错题）")
-        + "\n\n【最近出过的题】\n" + ("\n".join(f"- {s[:80]}" for s in recent_stems) or "（没有）")
-    )
     ids = {c["id"] for c in cards}
-    best: list[dict] = []
-    for _ in range(2):
-        data = await ask_json(provider, prompt, timeout)
-        qs = validate_questions(data.get("questions"), ids, charts)
-        if len(qs) > len(best):
-            best = qs
-        if len(best) >= max(size // 2, 1):
+    packs: dict[str, dict | None] = {}
+    accepted: dict[str, list[dict]] = {t: [] for t in TYPES}
+    sem = asyncio.Semaphore(4)
+
+    for rnd in range(1, 4):
+        need = {t: plan[t] - len(accepted[t]) for t in TYPES}
+        if all(n <= 0 for n in need.values()):
             break
-    if not best:
-        raise QuizError("模型出的题都不合格，再点一次试试")
-    return best
+        # 多出几道，审题时丢掉一些也够数
+        ask = {t: (n + max(1, n // 3) if n > 0 else 0) for t, n in need.items()}
+        done_stems = [q["stem"] for qs in accepted.values() for q in qs]
+        prompt = (
+            MAKE_TASK.format(size=sum(ask.values()), judge_true=_split_true(ask["judge"]), **ask)
+            + f"\n\n【易错点】\n{card_text}"
+            + "\n\n【看过的盘】\n" + ("\n".join(f"- {c}" for c in charts) or "（还没有，盘都自己编）")
+            + "\n\n【最近出过的题】\n" + ("\n".join(f"- {s[:80]}" for s in recent_stems) or "（没有）")
+            + "\n\n【这套已经出好的题】\n" + ("\n".join(f"- {s[:80]}" for s in done_stems) or "（没有）")
+        )
+        say(f"正在出题（第 {rnd} 轮）")
+        try:
+            data = await ask_json(provider, prompt, timeout)
+        except QuizError:
+            if rnd == 3:
+                break
+            continue
+        raw = validate_questions(data.get("questions"), ids)
+
+        say(f"正在排盘核对（第 {rnd} 轮）")
+        for q in raw:
+            if q["chart"] not in packs:
+                packs[q["chart"]] = await chart_pack(q["chart"])
+        raw = [q for q in raw if packs.get(q["chart"])]
+
+        done = 0
+
+        async def one(q: dict) -> dict | None:
+            nonlocal done
+            async with sem:
+                got = await review_question(provider, q, packs[q["chart"]]["facts"], ids, timeout)
+            done += 1
+            say(f"正在逐题审题（第 {rnd} 轮 {done} / {len(raw)}）")
+            return got
+
+        for q in await asyncio.gather(*(one(q) for q in raw)):
+            seen = {x["stem"] for qs in accepted.values() for x in qs}
+            if q and q["stem"] not in seen and len(accepted[q["type"]]) < plan[q["type"]]:
+                accepted[q["type"]].append(q)
+
+    out = [q for t in TYPES for q in accepted[t]]
+    if not out:
+        raise QuizError("模型出的题都没通过审题，再点一次试试")
+    for i, q in enumerate(out, 1):
+        q["id"] = f"q{i}"
+        pack = packs[q["chart"]]
+        q["facts"] = pack["facts"]
+        q["chart_info"] = pack["info"]
+        if q["type"] == "choice":
+            _shuffle_options(q)
+    return out
 
 
 # ---------------- 批改 ----------------
@@ -301,6 +415,8 @@ async def grade_subjective(provider: Any, items: list[dict], timeout: int) -> di
         lines = [f"【{it['id']}，{TYPE_NAMES[it['type']]}】", f"题目：{it['stem']}"]
         if it.get("chart"):
             lines.append(f"盘：{it['chart']}")
+        if it.get("facts"):
+            lines.append(f"这张盘的事实包：\n{it['facts']}")
         lines += [f"参考答案：{it['answer']}", f"解析：{it.get('explanation', '')}"]
         if it.get("points"):
             lines.append("这道题考的易错点：\n" + "\n".join(f"- {p}" for p in it["points"]))

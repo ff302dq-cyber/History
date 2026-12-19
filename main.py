@@ -19,13 +19,14 @@ from .core.forward import bot_nickname, forward_to, nickname_of, self_id_of, sen
 from .core.history import HistoryStore
 from .core.llm import KpError, run_chat
 from .core.quiz import TYPE_NAMES
+from .core.quizchart import chart_pack, normalize_chart
 from .core.quiz_service import QuizService
 from .core.render import to_nodes
 from .core.search import WebSearcher
 from .core.study import StudyStore
 
 PLUGIN_NAME = "astrbot_plugin_kp"
-VERSION = "2.1"
+VERSION = "2.2"
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 # 比消息合并插件（200000）等所有已知插件都高，保证最先拿到 kp 消息
 KP_PRIORITY = 1_000_000_000
@@ -39,6 +40,7 @@ QUIZ_WORDS = {"quiz", "出题"}
 LETTERS = "ABCDE"
 ASK_TASK = """【问小乙】这是我在 kp 错题本里做过的一道题，帮我把它讲透。
 请讲清楚：这道题考的是什么；正确的思路一步一步怎么走，每一步落在盘里或规则里的哪一处；我的答案对在哪、错在哪（答对了也说说还能想得更深的地方）；以后遇到类似的情况怎么判断，容易和什么搞混。
+按盲派的方法讲，不混用别的流派，也不要提起别的流派。
 参考答案和出题时的解析是模型写的，如果你认为它们本身有错，直接指出来，按你认为对的讲。"""
 
 
@@ -383,7 +385,8 @@ class KpPlugin(Star):
             self.study.add_note({
                 "key": self.study.note_key(s["id"], q["id"]), "set_id": s["id"], "qid": q["id"], "no": idx + 1,
                 "set_created": s.get("created", 0), "type": q["type"], "stem": q.get("stem", ""),
-                "chart": q.get("chart", ""), "options": q.get("options", []), "answer": q.get("answer"),
+                "chart": q.get("chart", ""), "chart_info": q.get("chart_info") or {},
+                "options": q.get("options", []), "answer": q.get("answer"),
                 "explanation": q.get("explanation", ""), "user_answer": (s.get("answers") or {}).get(q["id"]),
                 "verdict": r.get("verdict", ""), "comment": r.get("comment", ""),
                 "card_topics": [cards[c].get("topic", "") for c in q.get("cards", []) if c in cards],
@@ -428,21 +431,13 @@ class KpPlugin(Star):
             prompt += "\n\n这道题考的易错点（从我以前看盘的对话里整理的）：\n" + "\n".join(
                 f"- {c.get('topic', '')}：我当时说“{c.get('wrong', '')}”，正确的是“{c.get('right', '')}”" for c in points)
 
-        # 看盘题把这张盘的事实包也带上，跟平时 kp 看盘一样
-        if q.get("chart") and bool(self.config.get("facts_enabled", True)):
-            parts = q["chart"].split()
-            if len(parts) == 5:
-                school = str(self.config.get("facts_school", "盲派") or "盲派")
-                school = school if school in ("盲派", "子平") else "盲派"
-                now = datetime.now(SHANGHAI)
-                try:
-                    facts = await chart_facts(" ".join(parts[:4]) + (" 男" if parts[4] == "乾造" else " 女"), school,
-                                              now.year, now.month,
-                                              str(self.config.get("fact_prompt", DEFAULT_FACT_PROMPT) or ""))
-                    if facts:
-                        prompt += f"\n\n{facts.block}"
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning(f"[kp] 问小乙：事实包没算出来：{type(exc).__name__}: {exc}")
+        # 这道题的盘出题时已经排过，事实包存在题里；老题没存的现排一次（错题本一律按盲派）
+        facts_block = q.get("facts") or ""
+        if not facts_block and q.get("chart"):
+            pack = await chart_pack(normalize_chart(q["chart"]))
+            facts_block = pack["facts"] if pack else ""
+        if facts_block:
+            prompt += f"\n\n{facts_block}"
 
         pid = str(self.config.get("provider_id", "") or "").strip()
         provider = self.context.get_provider_by_id(pid) if pid else None

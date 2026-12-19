@@ -89,16 +89,43 @@ function answered(q) {
   return typeof v === "string" && v.trim() !== "";
 }
 
-function chartHtml(chart) {
+const ELEMENTS = {
+  甲: "wood", 乙: "wood", 寅: "wood", 卯: "wood",
+  丙: "fire", 丁: "fire", 巳: "fire", 午: "fire",
+  戊: "earth", 己: "earth", 辰: "earth", 戌: "earth", 丑: "earth", 未: "earth",
+  庚: "metal", 辛: "metal", 申: "metal", 酉: "metal",
+  壬: "water", 癸: "water", 亥: "water", 子: "water",
+};
+
+function gzChar(c) {
+  return `<span class="el-${ELEMENTS[c] || "none"}">${esc(c)}</span>`;
+}
+
+// 盘：上天干下地支，字按五行上色；下面一行大运
+function chartHtml(chart, info) {
   if (!chart) return "";
   const parts = String(chart).trim().split(/\s+/);
   const pillars = parts.slice(0, 4);
   const sex = parts[4] || "";
-  if (pillars.length !== 4) return `<p class="chart-note">${esc(chart)}</p>`;
+  if (pillars.length !== 4 || pillars.some((p) => p.length !== 2)) return `<p class="chart-note">${esc(chart)}</p>`;
   const cells = pillars
-    .map((p, i) => `<div class="pillar"><small>${PILLAR_NAMES[i]}</small><span>${esc(p)}</span></div>`)
+    .map(
+      (p, i) => `<div class="pillar ${i === 2 ? "day" : ""}">
+        <small>${PILLAR_NAMES[i]}柱</small>
+        <span class="gz">${gzChar(p[0])}</span>
+        <span class="gz">${gzChar(p[1])}</span>
+      </div>`,
+    )
     .join("");
-  return `<div class="chart">${cells}</div>${sex ? `<p class="chart-note">${esc(sex)}</p>` : ""}`;
+  const meta = [sex, info && info.birth, info && info.qiyun].filter(Boolean).map((x) => `<span>${esc(x)}</span>`).join("");
+  const dayun = info && info.dayun && info.dayun.length
+    ? `<div class="dayun"><small class="dayun-label">大运</small><div class="dayun-row">${info.dayun
+        .map(
+          (d) => `<div class="yun"><span class="yun-gz">${gzChar(d.gz[0])}${gzChar(d.gz[1])}</span><small>${esc(d.year || "")}</small><small>${esc(d.age || "")}</small></div>`,
+        )
+        .join("")}</div></div>`
+    : "";
+  return `<div class="board"><div class="chart">${cells}</div><div class="chart-meta">${meta}</div>${dayun}</div>`;
 }
 
 function verdictClass(v) {
@@ -279,8 +306,8 @@ function notesHtml(notes) {
           ${n.verdict ? `<span class="chip ${vc}">${esc(n.verdict)}</span>` : ""}
         </div>
         <div class="sub">${fmtTime(n.set_created)} 的卷子</div>
+        ${chartHtml(n.chart, n.chart_info)}
         <div class="stem pre">${esc(n.stem)}</div>
-        ${chartHtml(n.chart)}
         ${options}
         <div class="answer-box mine ${vc}"><span class="label">你的答案</span><span class="pre">${mine ? esc(mine) : "没作答"}</span></div>
         <div class="answer-box"><span class="label">参考答案</span><span class="pre">${esc(fmtAnswer(q, n.answer))}</span></div>
@@ -444,8 +471,8 @@ function renderDo() {
     <div class="progress"><div style="width:${pct}%"></div></div>
     <div class="card">
       <span class="chip type">${TYPE_NAMES[q.type] || q.type}</span>
+      ${chartHtml(q.chart, q.chart_info)}
       <div class="stem pre">${esc(q.stem)}</div>
-      ${chartHtml(q.chart)}
       ${input}
     </div>
     <div class="dots">${dots}</div>
@@ -569,8 +596,8 @@ function renderResult() {
           <span class="chip type">${TYPE_NAMES[q.type] || q.type}</span>
           <span class="chip ${vc}">${esc(r.verdict || "未批改")}</span>
         </div>
+        ${chartHtml(q.chart, q.chart_info)}
         <div class="stem pre">${esc(q.stem)}</div>
-        ${chartHtml(q.chart)}
         ${options}
         <div class="answer-box mine ${vc}"><span class="label">你的答案</span><span class="pre">${mine ? esc(mine) : "没作答"}</span></div>
         <div class="answer-box"><span class="label">参考答案</span><span class="pre">${esc(correct)}</span></div>

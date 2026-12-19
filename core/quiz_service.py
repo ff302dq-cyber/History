@@ -131,7 +131,7 @@ class QuizService:
         recent = []
         for s in self.store.all_sets()[-5:]:
             recent += [q["stem"] for q in s.get("questions", []) if ids & set(q.get("cards", []))]
-        questions = await make_questions(provider, picked, charts, recent[-30:], size, timeout)
+        questions = await make_questions(provider, picked, charts, recent[-30:], size, timeout, self._step)
 
         sid = st["next_set"]
         st["next_set"] = sid + 1
@@ -349,11 +349,12 @@ class QuizService:
         if s.get("status") == "new":  # 没交卷前不给答案和解析
             hidden = []
             for q in s["questions"]:
-                hidden.append({k: v for k, v in q.items() if k not in ("answer", "explanation")})
+                hidden.append({k: v for k, v in q.items() if k not in ("answer", "explanation", "facts")})
             return {**s, "questions": hidden, "answers": {}, "results": {}}
         cards = {c["id"]: c.get("topic", "") for c in self.store.cards()}
         notes = self.store.note_keys()
         for q in s["questions"]:
+            q.pop("facts", None)  # 事实包只给模型看
             q["card_topics"] = [cards[c] for c in q.get("cards", []) if c in cards]
             q["in_notebook"] = self.store.note_key(sid, q["id"]) in notes
         return s

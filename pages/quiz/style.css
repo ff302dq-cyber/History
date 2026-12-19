@@ -402,38 +402,118 @@ button:disabled {
   margin: 10px 0 14px;
 }
 
+/* 盘：上天干下地支，五行配色 */
+.board {
+  background: var(--bg);
+  border-radius: 16px;
+  padding: 12px 10px 10px;
+  margin: 10px 0 4px;
+}
+
 .chart {
   display: grid;
   grid-template-columns: repeat(4, 1fr);
   gap: 8px;
-  margin: 6px 0 14px;
 }
 
 .pillar {
-  background: var(--lime-soft);
+  background: var(--card);
+  border: 1px solid var(--line);
   border-radius: 14px;
   text-align: center;
-  padding: 8px 0;
+  padding: 6px 0 8px;
+}
+
+.pillar.day {
+  border-color: var(--lime);
 }
 
 .pillar small {
   display: block;
   color: var(--muted);
   font-size: 12px;
+  margin-bottom: 2px;
 }
 
-.pillar span {
+.pillar .gz {
   display: block;
-  font-size: 22px;
-  font-weight: 700;
-  letter-spacing: 2px;
+  font-size: 28px;
+  font-weight: 800;
+  line-height: 1.25;
+}
+
+.el-wood { color: #2e8b4f; }
+.el-fire { color: #d64535; }
+.el-earth { color: #8a5a2b; }
+.el-metal { color: #c48a10; }
+.el-water { color: #2b6cb0; }
+
+html.dark .el-wood { color: #66cc85; }
+html.dark .el-fire { color: #f2715f; }
+html.dark .el-earth { color: #cf9d5f; }
+html.dark .el-metal { color: #ecb840; }
+html.dark .el-water { color: #6aa6ea; }
+
+.chart-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.chart-meta span {
+  background: var(--card);
+  border-radius: 999px;
+  padding: 1px 8px;
+}
+
+.dayun {
+  margin-top: 8px;
+}
+
+.dayun-label {
+  display: block;
+  color: var(--muted);
+  font-size: 12px;
+  margin-bottom: 4px;
+}
+
+.dayun-row {
+  display: flex;
+  gap: 6px;
+  overflow-x: auto;
+  padding-bottom: 2px;
+  -webkit-overflow-scrolling: touch;
+}
+
+.yun {
+  flex: none;
+  min-width: 52px;
+  background: var(--card);
+  border-radius: 10px;
+  text-align: center;
+  padding: 4px 6px;
   line-height: 1.3;
+}
+
+.yun-gz {
+  display: block;
+  font-size: 16px;
+  font-weight: 800;
+}
+
+.yun small {
+  display: block;
+  color: var(--muted);
+  font-size: 11px;
 }
 
 .chart-note {
   color: var(--muted);
   font-size: 13px;
-  margin: -8px 0 12px;
+  margin: 6px 0 12px;
 }
 
 .options {
