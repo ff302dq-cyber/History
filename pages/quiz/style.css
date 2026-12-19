@@ -19,16 +19,17 @@
 }
 
 html.dark {
-  --bg: #1a1f12;
-  --card: #232a17;
-  --line: #364121;
-  --text: #ebf2d6;
-  --muted: #a3af86;
+  /* 深色：底色用不带绿的中性深灰，黄绿重点色不变 */
+  --bg: #1b1b1d;
+  --card: #262628;
+  --line: #3a3a3d;
+  --text: #ececec;
+  --muted: #9d9da3;
   --lime-ink: #c9e35b;
-  --lime-soft: #34431a;
-  --yellow-soft: #474322;
-  --coral-soft: #4c2e25;
-  --right-soft: #34441c;
+  --lime-soft: #3a4122;
+  --yellow-soft: #45401f;
+  --coral-soft: #4a2c25;
+  --right-soft: #34401f;
   --shadow: none;
 }
 
@@ -105,10 +106,10 @@ button:disabled {
 }
 
 .hero::after {
-  right: 26px;
-  top: 18px;
-  width: 34px;
-  height: 34px;
+  right: 22px;
+  top: 58px;
+  width: 26px;
+  height: 26px;
   border-radius: 12px;
   background: rgba(241, 227, 106, 0.75);
   transform: rotate(18deg);
@@ -120,6 +121,31 @@ button:disabled {
   margin: 0;
   font-size: 24px;
   letter-spacing: 1px;
+}
+
+.theme-pick {
+  position: absolute;
+  top: 14px;
+  right: 14px;
+  z-index: 2;
+  display: flex;
+  background: rgba(255, 255, 245, 0.55);
+  border-radius: 999px;
+  padding: 3px;
+}
+
+.theme-pick button {
+  background: transparent;
+  color: var(--on-lime);
+  font-size: 12px;
+  font-weight: 600;
+  padding: 3px 9px;
+  border-radius: 999px;
+}
+
+.theme-pick button.on {
+  background: var(--on-lime);
+  color: #f5f8e8;
 }
 
 .hero p {

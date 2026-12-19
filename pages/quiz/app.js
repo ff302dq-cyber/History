@@ -389,6 +389,7 @@ function renderHome() {
   const tab = (key, name) => `<button data-tab="${key}" class="${state.tab === key ? "on" : ""}">${name}</button>`;
   app.innerHTML = `
     <section class="hero">
+      ${themePickHtml()}
       <h1>kp 错题本</h1>
       <p>出题、批改、小乙的讲解都会发到 QQ 小窗</p>
       <div class="stats">
@@ -825,9 +826,40 @@ async function askXiaoyi(btn) {
 }
 
 // ---------- 启动 ----------
-function applyTheme(ctx) {
-  document.documentElement.classList.toggle("dark", !!(ctx && ctx.isDark));
+// 主题：自动（跟 AstrBot 后台走）、浅色、深色，选了记在这台设备上
+const THEME_KEY = "kp-quiz-theme";
+const THEMES = [["auto", "自动"], ["light", "浅色"], ["dark", "深色"]];
+let themeChoice = "auto";
+let hostDark = false;
+try {
+  themeChoice = localStorage.getItem(THEME_KEY) || "auto";
+} catch (_) {
+  /* 不让用本地存储就每次都用自动 */
 }
+
+function applyTheme() {
+  const dark = themeChoice === "dark" || (themeChoice === "auto" && hostDark);
+  document.documentElement.classList.toggle("dark", dark);
+}
+
+function themePickHtml() {
+  return `<div class="theme-pick">${THEMES.map(
+    ([k, name]) => `<button type="button" data-theme-pick="${k}" class="${themeChoice === k ? "on" : ""}">${name}</button>`,
+  ).join("")}</div>`;
+}
+
+document.addEventListener("click", (e) => {
+  const btn = e.target.closest && e.target.closest("[data-theme-pick]");
+  if (!btn) return;
+  themeChoice = btn.dataset.themePick;
+  try {
+    localStorage.setItem(THEME_KEY, themeChoice);
+  } catch (_) {
+    /* 存不下也照样切换，只是下次打开回到自动 */
+  }
+  applyTheme();
+  btn.parentElement.outerHTML = themePickHtml();
+});
 
 async function boot() {
   if (!bridge) {
@@ -835,8 +867,14 @@ async function boot() {
     return;
   }
   const ctx = await bridge.ready();
-  applyTheme(ctx);
-  if (typeof bridge.onContext === "function") bridge.onContext(applyTheme);
+  hostDark = !!(ctx && ctx.isDark);
+  applyTheme();
+  if (typeof bridge.onContext === "function") {
+    bridge.onContext((c) => {
+      hostDark = !!(c && c.isDark);
+      applyTheme();
+    });
+  }
   await refreshHome();
 }
 
