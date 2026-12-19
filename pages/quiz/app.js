@@ -101,32 +101,94 @@ function gzChar(c) {
   return `<span class="el-${ELEMENTS[c] || "none"}">${esc(c)}</span>`;
 }
 
-// 盘：上天干下地支，字按五行上色；下面一行大运
-function chartHtml(chart, info) {
+// 和后端事实包同一张藏干表，本气在前
+const HIDDEN = {
+  子: "癸", 丑: "己癸辛", 寅: "甲丙戊", 卯: "乙", 辰: "戊乙癸", 巳: "丙戊庚",
+  午: "丁己", 未: "己丁乙", 申: "庚壬戊", 酉: "辛", 戌: "戊辛丁", 亥: "壬甲",
+};
+const STEM_ELEM = { 甲: "木", 乙: "木", 丙: "火", 丁: "火", 戊: "土", 己: "土", 庚: "金", 辛: "金", 壬: "水", 癸: "水" };
+const GEN = { 木: "火", 火: "土", 土: "金", 金: "水", 水: "木" };
+const CTRL = { 木: "土", 土: "水", 水: "火", 火: "金", 金: "木" };
+const YANG_STEMS = "甲丙戊庚壬";
+
+function shishen(day, x) {
+  const de = STEM_ELEM[day];
+  const xe = STEM_ELEM[x];
+  if (!de || !xe) return "";
+  const same = YANG_STEMS.includes(day) === YANG_STEMS.includes(x);
+  if (de === xe) return same ? "比肩" : "劫财";
+  if (GEN[de] === xe) return same ? "食神" : "伤官";
+  if (GEN[xe] === de) return same ? "偏印" : "正印";
+  if (CTRL[de] === xe) return same ? "偏财" : "正财";
+  return same ? "七杀" : "正官";
+}
+
+// 一柱：柱名、天干十神、天干、地支、藏干和藏干十神
+function pillarHtml(gz, day, label, sub, cls, isDay) {
+  const hidden = (HIDDEN[gz[1]] || "")
+    .split("")
+    .map((h) => `<span class="cang">${gzChar(h)}<i>${shishen(day, h)}</i></span>`)
+    .join("");
+  return `<div class="pillar ${cls || ""}">
+    <small>${esc(label)}</small>
+    ${sub ? `<small class="pillar-sub">${esc(sub)}</small>` : ""}
+    <span class="ss">${isDay ? "日主" : shishen(day, gz[0])}</span>
+    <span class="gz">${gzChar(gz[0])}</span>
+    <span class="gz">${gzChar(gz[1])}</span>
+    <span class="cangs">${hidden}</span>
+  </div>`;
+}
+
+// 盘：上天干下地支，按五行上色，带十神和藏干；点下面的大运，那步运插到盘最左边
+const boards = [];
+
+function chartHtml(chart, info, sel = -1, keep = -1) {
   if (!chart) return "";
   const parts = String(chart).trim().split(/\s+/);
   const pillars = parts.slice(0, 4);
   const sex = parts[4] || "";
   if (pillars.length !== 4 || pillars.some((p) => p.length !== 2)) return `<p class="chart-note">${esc(chart)}</p>`;
-  const cells = pillars
-    .map(
-      (p, i) => `<div class="pillar ${i === 2 ? "day" : ""}">
-        <small>${PILLAR_NAMES[i]}柱</small>
-        <span class="gz">${gzChar(p[0])}</span>
-        <span class="gz">${gzChar(p[1])}</span>
-      </div>`,
-    )
-    .join("");
+  const day = pillars[2][0];
+  let id = keep;
+  if (id < 0) {
+    id = boards.length;
+    boards.push({ chart, info });
+  }
+  const dayun = (info && info.dayun) || [];
+  const chosen = sel >= 0 && dayun[sel] && dayun[sel].gz && dayun[sel].gz.length === 2 ? dayun[sel] : null;
+  const cols = (chosen ? 5 : 4);
+  let cells = chosen
+    ? pillarHtml(chosen.gz, day, "大运", chosen.year ? `${chosen.year}起` : "\u00a0", "yun-col", false)
+    : "";
+  // 有大运那一栏时，四柱也占一行同样高的空行，干支才对得齐
+  const pad = chosen ? "\u00a0" : "";
+  cells += pillars.map((p, i) => pillarHtml(p, day, `${PILLAR_NAMES[i]}柱`, pad, i === 2 ? "day" : "", i === 2)).join("");
   const meta = [sex, info && info.birth, info && info.qiyun].filter(Boolean).map((x) => `<span>${esc(x)}</span>`).join("");
-  const dayun = info && info.dayun && info.dayun.length
-    ? `<div class="dayun"><small class="dayun-label">大运</small><div class="dayun-row">${info.dayun
+  const strip = dayun.length
+    ? `<div class="dayun"><small class="dayun-label">大运（点一下放进盘里，再点收回）</small><div class="dayun-row">${dayun
         .map(
-          (d) => `<div class="yun"><span class="yun-gz">${gzChar(d.gz[0])}${gzChar(d.gz[1])}</span><small>${esc(d.year || "")}</small><small>${esc(d.age || "")}</small></div>`,
+          (d, i) => `<button type="button" class="yun ${i === sel ? "on" : ""}" data-yun="${i}"><span class="yun-gz">${gzChar(d.gz[0])}${gzChar(d.gz[1])}</span><small>${esc(d.year || "")}</small><small>${esc(d.age || "")}</small></button>`,
         )
         .join("")}</div></div>`
     : "";
-  return `<div class="board"><div class="chart">${cells}</div><div class="chart-meta">${meta}</div>${dayun}</div>`;
+  return `<div class="board" data-board="${id}"><div class="chart cols-${cols}">${cells}</div><div class="chart-meta">${meta}</div>${strip}</div>`;
 }
+
+// 点大运：只重画这一张盘，题目里填了一半的答案不受影响
+document.addEventListener("click", (e) => {
+  const btn = e.target.closest && e.target.closest(".yun[data-yun]");
+  if (!btn) return;
+  const board = btn.closest(".board");
+  const b = board && boards[Number(board.dataset.board)];
+  if (!b) return;
+  const i = Number(btn.dataset.yun);
+  const row = board.querySelector(".dayun-row");
+  const scroll = row ? row.scrollLeft : 0;
+  const sel = btn.classList.contains("on") ? -1 : i;
+  board.outerHTML = chartHtml(b.chart, b.info, sel, Number(board.dataset.board));
+  const again = document.querySelector(`.board[data-board="${board.dataset.board}"] .dayun-row`);
+  if (again) again.scrollLeft = scroll;
+});
 
 function verdictClass(v) {
   return { 对: "right", 部分对: "partial", 错: "wrong" }[v] || "gray";
