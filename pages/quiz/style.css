@@ -421,6 +421,11 @@ button:disabled {
   gap: 4px;
 }
 
+.chart.cols-6 {
+  grid-template-columns: repeat(6, 1fr);
+  gap: 3px;
+}
+
 .pillar {
   background: var(--card);
   border: 1px solid var(--line);
@@ -437,6 +442,11 @@ button:disabled {
 .pillar.yun-col {
   background: var(--lime-soft);
   border-color: var(--lime-deep);
+}
+
+.pillar.nian-col {
+  background: var(--yellow-soft);
+  border-color: #d9c64a;
 }
 
 .pillar small {
@@ -462,6 +472,15 @@ button:disabled {
 
 .cols-5 .pillar .gz {
   font-size: 24px;
+}
+
+.cols-6 .pillar .gz {
+  font-size: 21px;
+}
+
+.cols-6 .pillar .ss,
+.cols-6 .pillar small {
+  font-size: 11px;
 }
 
 .cangs {
@@ -490,6 +509,10 @@ button:disabled {
 
 .cols-5 .cang {
   font-size: 11px;
+}
+
+.cols-6 .cang {
+  font-size: 10px;
 }
 
 .el-wood { color: #2e8b4f; }
@@ -549,6 +572,39 @@ html.dark .el-water { color: #6aa6ea; }
   text-align: center;
   padding: 4px 6px;
   line-height: 1.3;
+}
+
+.yun.nian {
+  min-width: 46px;
+}
+
+.nian-row {
+  margin-top: 4px;
+}
+
+.nian-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  padding: 2px 0;
+}
+
+.nian-toggle .arrow {
+  width: 7px;
+  height: 7px;
+  border-right: 2px solid currentColor;
+  border-bottom: 2px solid currentColor;
+  transform: rotate(-45deg);
+  transition: transform 0.15s;
+  margin-left: 2px;
+}
+
+.nian-toggle.open .arrow {
+  transform: rotate(45deg);
+  margin-top: -3px;
 }
 
 .yun.on {

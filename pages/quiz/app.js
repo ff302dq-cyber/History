@@ -138,10 +138,40 @@ function pillarHtml(gz, day, label, cls, dayName) {
   </div>`;
 }
 
-// 盘：上天干下地支，按五行上色，带十神和藏干；点下面的大运，那步运插到盘最左边
+// 盘：上天干下地支，按五行上色，带十神和藏干。点大运、流年，放进盘的最左边（流年在大运左边）
 const boards = [];
+// 每张盘点了哪步运、哪个流年、流年那排开没开；按盘记住，做题时重画页面也不丢
+const boardState = new Map();
+const STEM_ORDER = "甲乙丙丁戊己庚辛壬癸";
+const BRANCH_ORDER = "子丑寅卯辰巳午未申酉戌亥";
 
-function chartHtml(chart, info, sel = -1, keep = -1) {
+function yearGz(y) {
+  return STEM_ORDER[(((y - 4) % 10) + 10) % 10] + BRANCH_ORDER[(((y - 4) % 12) + 12) % 12];
+}
+
+// 每步大运管哪几年：从这步的交运年到下一步的前一年，最后一步算十年
+function yunYears(dayun, i) {
+  const start = Number(dayun[i] && dayun[i].year);
+  if (!start) return [];
+  const next = Number(dayun[i + 1] && dayun[i + 1].year) || start + 10;
+  const out = [];
+  for (let y = start; y < next; y += 1) out.push(y);
+  return out;
+}
+
+function yunOfYear(dayun, y) {
+  for (let i = dayun.length - 1; i >= 0; i -= 1) {
+    if (Number(dayun[i].year) && Number(dayun[i].year) <= y) return i;
+  }
+  return -1;
+}
+
+function getBoardState(chart) {
+  if (!boardState.has(chart)) boardState.set(chart, { yun: -1, nian: 0, open: false });
+  return boardState.get(chart);
+}
+
+function chartHtml(chart, info, keep = -1) {
   if (!chart) return "";
   const parts = String(chart).trim().split(/\s+/);
   const pillars = parts.slice(0, 4);
@@ -153,40 +183,100 @@ function chartHtml(chart, info, sel = -1, keep = -1) {
     id = boards.length;
     boards.push({ chart, info });
   }
-  const dayun = (info && info.dayun) || [];
-  const chosen = sel >= 0 && dayun[sel] && dayun[sel].gz && dayun[sel].gz.length === 2 ? dayun[sel] : null;
-  const cols = (chosen ? 5 : 4);
-  let cells = chosen
-    ? pillarHtml(chosen.gz, day, "大运", "yun-col", "")
-    : "";
+  const st = getBoardState(chart);
+  const dayun = ((info && info.dayun) || []).filter((d) => d && d.gz && d.gz.length === 2);
+  const yun = st.yun >= 0 && dayun[st.yun] ? dayun[st.yun] : null;
+
+  let cells = "";
+  let cols = 4;
+  if (st.nian) {
+    cells += pillarHtml(yearGz(st.nian), day, "流年", "nian-col", "");
+    cols += 1;
+  }
+  if (yun) {
+    cells += pillarHtml(yun.gz, day, "大运", "yun-col", "");
+    cols += 1;
+  }
   const dayName = sex === "坤造" ? "元女" : sex === "乾造" ? "元男" : "日主";
   cells += pillars.map((p, i) => pillarHtml(p, day, `${PILLAR_NAMES[i]}柱`, i === 2 ? "day" : "", i === 2 ? dayName : "")).join("");
+
   const birth = info && info.birth ? info.birth.replace(/\s+/g, "") : "";
   const meta = [sex, birth, info && info.qiyun].filter(Boolean).map((x) => `<span>${esc(x)}</span>`).join("");
-  const strip = dayun.length
-    ? `<div class="dayun"><small class="dayun-label">大运</small><div class="dayun-row">${dayun
-        .map(
-          (d, i) => `<button type="button" class="yun ${i === sel ? "on" : ""}" data-yun="${i}"><span class="yun-gz">${gzChar(d.gz[0])}${gzChar(d.gz[1])}</span><small>${esc(d.year || "")}</small><small>${esc(d.age || "")}</small></button>`,
-        )
-        .join("")}</div></div>`
-    : "";
+
+  let strip = "";
+  if (dayun.length) {
+    strip = `<div class="dayun"><small class="dayun-label">大运</small><div class="dayun-row">${dayun
+      .map(
+        (d, i) => `<button type="button" class="yun ${i === st.yun ? "on" : ""}" data-yun="${i}"><span class="yun-gz">${gzChar(d.gz[0])}${gzChar(d.gz[1])}</span><small>${esc(d.year || "")}</small><small>${esc(d.age || "")}</small></button>`,
+      )
+      .join("")}</div></div>`;
+    // 流年那排：平时收着，点箭头展开；列的是点中那步运的十年，没点运就列现在这步运的
+    let focus = st.yun;
+    if (focus < 0) focus = yunOfYear(dayun, new Date().getFullYear());
+    if (focus < 0) focus = 0;
+    const years = yunYears(dayun, focus);
+    if (years.length) {
+      const list = st.open
+        ? `<div class="dayun-row nian-row">${years
+            .map((y) => {
+              const gz = yearGz(y);
+              return `<button type="button" class="yun nian ${y === st.nian ? "on" : ""}" data-nian="${y}" data-of="${focus}"><span class="yun-gz">${gzChar(gz[0])}${gzChar(gz[1])}</span><small>${y}</small></button>`;
+            })
+            .join("")}</div>`
+        : "";
+      strip += `<div class="dayun"><button type="button" class="nian-toggle ${st.open ? "open" : ""}" data-nian-toggle="1">流年<span class="arrow"></span></button>${list}</div>`;
+    }
+  }
   return `<div class="board" data-board="${id}"><div class="chart cols-${cols}">${cells}</div><div class="chart-meta">${meta}</div>${strip}</div>`;
 }
 
-// 点大运：只重画这一张盘，题目里填了一半的答案不受影响
+// 点大运、流年、流年箭头：只重画这一张盘，题目里填了一半的答案不受影响
 document.addEventListener("click", (e) => {
-  const btn = e.target.closest && e.target.closest(".yun[data-yun]");
+  const btn = e.target.closest && e.target.closest("[data-yun], [data-nian], [data-nian-toggle]");
   if (!btn) return;
   const board = btn.closest(".board");
   const b = board && boards[Number(board.dataset.board)];
   if (!b) return;
-  const i = Number(btn.dataset.yun);
-  const row = board.querySelector(".dayun-row");
-  const scroll = row ? row.scrollLeft : 0;
-  const sel = btn.classList.contains("on") ? -1 : i;
-  board.outerHTML = chartHtml(b.chart, b.info, sel, Number(board.dataset.board));
-  const again = document.querySelector(`.board[data-board="${board.dataset.board}"] .dayun-row`);
-  if (again) again.scrollLeft = scroll;
+  const st = getBoardState(b.chart);
+  const dayun = ((b.info && b.info.dayun) || []).filter((d) => d && d.gz && d.gz.length === 2);
+  if (btn.dataset.nianToggle) {
+    st.open = !st.open;
+  } else if (btn.dataset.nian) {
+    const y = Number(btn.dataset.nian);
+    if (st.nian === y) {
+      st.nian = 0;
+    } else {
+      st.nian = y;
+      st.yun = Number(btn.dataset.of); // 流年连着它所在的那步运一起放进盘
+    }
+  } else {
+    const i = Number(btn.dataset.yun);
+    if (st.yun === i) {
+      st.yun = -1;
+      st.nian = 0;
+    } else {
+      st.yun = i;
+      if (st.nian && !yunYears(dayun, i).includes(st.nian)) st.nian = 0;
+    }
+  }
+  const oldYun = board.querySelector(".dayun-row:not(.nian-row)");
+  const oldNian = board.querySelector(".nian-row");
+  const yunScroll = oldYun ? oldYun.scrollLeft : 0;
+  const nianScroll = oldNian ? oldNian.scrollLeft : 0;
+  board.outerHTML = chartHtml(b.chart, b.info, Number(board.dataset.board));
+  const fresh = document.querySelector(`.board[data-board="${board.dataset.board}"]`);
+  const yunRow = fresh && fresh.querySelector(".dayun-row:not(.nian-row)");
+  if (yunRow) yunRow.scrollLeft = yunScroll;
+  const nianRow = fresh && fresh.querySelector(".nian-row");
+  if (nianRow) {
+    if (btn.dataset.nian) {
+      nianRow.scrollLeft = nianScroll; // 点的就是这一排，留在原处
+    } else {
+      // 刚展开或换了运：滚到点中的那年，没点就滚到今年
+      const target = nianRow.querySelector(".yun.on") || nianRow.querySelector(`[data-nian="${new Date().getFullYear()}"]`);
+      if (target) nianRow.scrollLeft = Math.max(target.offsetLeft - nianRow.offsetLeft - 8, 0);
+    }
+  }
 });
 
 function verdictClass(v) {
