@@ -26,7 +26,7 @@ from .core.search import WebSearcher
 from .core.study import StudyStore, backfill_numbers
 
 PLUGIN_NAME = "astrbot_plugin_kp"
-VERSION = "2.9"
+VERSION = "2.10"
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 # 比消息合并插件（200000）等所有已知插件都高，保证最先拿到 kp 消息
 KP_PRIORITY = 1_000_000_000
@@ -39,8 +39,11 @@ CLEAR_WORDS = {"clear", "清空"}
 QUIZ_WORDS = {"quiz", "出题"}
 # kp 总结（kpsummary 也行）：把上次总结之后的看盘记录按盘总结，写在网页上，写好了小窗通知一句
 SUMMARY_WORDS = {"总结", "summary"}
-# kp 编号 更新 反馈内容（更新、反馈都行）：当成一轮对话回答，总结过的盘还在后台把反馈并进总结
+# kp 编号 更新 反馈内容（更新、反馈都行，要写在“kp 编号 问题”前面判断）：当成一轮对话回答，总结过的盘还在后台把反馈并进总结
 UPDATE_RE = re.compile(r"^(\d{1,6})\s*(?:号盘?)?\s*(?:更新|反馈|update)(?:[\s:：,，]+|$)(.*)$", re.S | re.I)
+# kp 编号 问题：直接问某张盘。“115号盘 …”一定当盘号；“115 …”只有这个号存在时才当盘号
+ASK_NO_RE = re.compile(r"^(\d{1,6})\s*号盘?[\s:：,，]*(.*)$", re.S)
+ASK_BARE_RE = re.compile(r"^(\d{1,6})(?:[\s:：,，]+(.*))?$", re.S)
 # 以前不带编号的写法，现在提示带上编号
 OLD_UPDATE_RE = re.compile(r"^(?:更新|反馈|update)(?:[\s:：,，]+|$)", re.I)
 LETTERS = "ABCDE"
@@ -178,8 +181,29 @@ class KpPlugin(Star):
             m = UPDATE_RE.match(question)
             if m:
                 await self._feedback_turn(event, uid, int(m.group(1)), m.group(2).strip())
-            else:
-                await self._answer(event, uid, question)
+                return
+            if await self._ask_by_no(event, uid, question):
+                return
+            await self._answer(event, uid, question)
+
+    async def _ask_by_no(self, event: AstrMessageEvent, uid: str, question: str) -> bool:
+        """kp 编号 问题：把那张盘带上再问。不是这种写法返回 False，照普通提问走"""
+        explicit = ASK_NO_RE.match(question)
+        m = explicit or ASK_BARE_RE.match(question)
+        if not m or self.study is None:
+            return False
+        no, ask = int(m.group(1)), (m.group(2) or "").strip()
+        chart = self.study.book.chart_of(no)
+        if not chart:
+            if explicit:
+                await self._say(event, f"kp 没有 {no} 号盘。编号在看盘回复的开头，网页“总结”里也有。")
+                return True
+            return False  # 比如“kp 2028 年运势”，没有这个号就当普通问题
+        if not ask:
+            await self._say(event, f"kp {no} 后面跟上要问的内容。")
+            return True
+        await self._answer(event, uid, f"问的是 {no} 号盘：{chart}\n{ask}", lead=f"这是 {no} 号盘（{chart}）。")
+        return True
 
     async def _feedback_turn(self, event: AstrMessageEvent, uid: str, no: int, content: str) -> None:
         """kp 编号 更新：命主反馈当成一轮对话回答，能接着追问；总结过的盘同时在后台更新总结"""
