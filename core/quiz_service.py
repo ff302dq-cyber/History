@@ -21,7 +21,7 @@ from .quiz import (
     pick_cards,
 )
 from .study import StudyStore
-from .summary import build_groups, new_summary, summarize_all, summary_nodes
+from .summary import build_groups, new_summary, summarize_all, summary_notice
 
 Notify = Callable[[str], Awaitable[None]]
 GRADE_PARALLEL = 4  # 主观题同时批几道
@@ -29,12 +29,11 @@ GRADE_PARALLEL = 4  # 主观题同时批几道
 
 class QuizService:
     def __init__(self, store: StudyStore, get_provider: Callable[[], Any], get_int: Callable[[str, int], int],
-                 notify: Notify | None = None, notify_forward: Callable[[list[str]], Awaitable[None]] | None = None):
+                 notify: Notify | None = None):
         self.store = store
         self._get_provider = get_provider
         self._get_int = get_int
         self._notify_fn = notify
-        self._forward_fn = notify_forward
         self.job: dict = {"running": False, "kind": "", "step": "", "error": "", "set_id": None}
         self._task: asyncio.Task | None = None
         self._bg: set[asyncio.Task] = set()
@@ -350,14 +349,7 @@ class QuizService:
             self.store.save_state(st)
             self.job["summary_id"] = sid
             self._step("总结好了")
-            nodes = summary_nodes(summary, max(self._get_int("node_max_chars", 3000), 500))
-            try:
-                if not self._forward_fn:
-                    raise RuntimeError("没有合并转发通道")
-                await self._forward_fn(nodes)
-            except Exception as exc:  # noqa: BLE001
-                logger.error(f"[kp] 总结的合并转发没发出去：{type(exc).__name__}: {exc}")
-                await self._notify(f"kp 总结好了，但合并转发没发出去（{str(exc)[:100]}），去 AstrBot 后台 kp 错题本页面的“总结”里看。")
+            await self._notify(summary_notice(summary))
 
         self._start("summary", work)
         return "", info

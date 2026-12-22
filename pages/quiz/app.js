@@ -339,7 +339,7 @@ function startPolling() {
 async function onJobFinished(job) {
   if (job.error) toast(job.error);
   if (job.kind === "summary" && !job.error) {
-    toast("总结好了，也用合并转发发到 QQ 小窗了");
+    toast("总结写好了");
     if (state.view === "home") {
       state.tab = "sums";
       state.summaries = null;
@@ -516,7 +516,7 @@ async function summarize() {
     const res = await api.summarize();
     if (state.overview) state.overview.job = res.job;
     updateJobBox(res.job);
-    toast(`开始总结 ${res.count} 条记录，好了会发 QQ 小窗`);
+    toast(`开始总结 ${res.count} 条记录，写好了会在 QQ 小窗通知你`);
     startPolling();
   } catch (err) {
     toast(errText(err));

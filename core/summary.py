@@ -1,4 +1,4 @@
-"""kp 总结：把上次总结之后的看盘记录按盘分组，每张盘写一份复盘笔记。
+"""kp 总结：把上次总结之后的看盘记录按盘分组，每张盘写一份复盘笔记，存好后在网页上看，QQ 小窗只通知一句。
 
 每张盘调两次模型：第一次写总结；第二次专门回头对着原始对话找漏掉的命主真实反馈，反馈一条都不能少。
 """
@@ -13,7 +13,6 @@ from zoneinfo import ZoneInfo
 
 from .quiz import QuizError, ask_json, clean
 from .quizchart import chart_pack, normalize_chart
-from .render import split_long
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 FOLLOW_GAP = 12 * 3600      # 没带盘的追问，离上一张盘多久以内还算这张盘的
@@ -149,47 +148,17 @@ async def summarize_all(provider: Any, entries: list[dict], start: int, timeout:
     return list(await asyncio.gather(*(one(c) for c in order)))
 
 
-def summary_nodes(summary: dict, limit: int) -> list[str]:
-    """发 QQ 的合并转发：第一条是概况，后面每张盘一条（太长就拆）"""
+def summary_notice(summary: dict) -> str:
+    """写好以后发 QQ 小窗的一句通知，总结本身只在网页上看"""
     charts = [c for c in summary["charts"] if c["chart"]]
-    other = [c for c in summary["charts"] if not c["chart"]]
+    other = any(not c["chart"] for c in summary["charts"])
     fb = sum(len(c["feedback"]) for c in summary["charts"])
     mk = sum(len(c["mistakes"]) for c in summary["charts"])
-    head = (
-        f"kp 总结｜{_day(summary['created'])}\n\n"
-        f"这次总结了 {_day(summary['from_t'])} 到 {_day(summary['to_t'])} 的 {summary['count']} 条看盘记录，"
-        f"共 {len(charts)} 张盘" + ("，另有没带盘的问答" if other else "") + "。\n"
-        f"看错的地方 {mk} 处，命主真实反馈 {fb} 条。\n"
-        "所有总结过的盘都能在 AstrBot 后台 kp 错题本页面的“总结”里看到。"
+    return (
+        f"kp 总结写好了：{_day(summary['from_t'])} 到 {_day(summary['to_t'])} 的 {summary['count']} 条看盘记录，"
+        f"共 {len(charts)} 张盘" + ("，另有没带盘的问答" if other else "") + f"，看错 {mk} 处，命主真实反馈 {fb} 条。\n"
+        "去 AstrBot 后台 kp 错题本页面的“总结”里看。"
     )
-    nodes = [head]
-    for n, c in enumerate(charts + other, 1):
-        title = f"【盘 {n}】{c['chart']}" if c["chart"] else "【没带盘的问答】"
-        a, b = _day(c["first_t"]), _day(c["last_t"])
-        lines = [title, f"聊了 {c['count']} 段（{a if a == b else f'{a} 到 {b}'}）"]
-        if c["overview"]:
-            lines += ["", "这张盘的看法：" if c["chart"] else "聊了什么：", c["overview"]]
-        lines += ["", "我错的地方："]
-        if c["mistakes"]:
-            for k, m in enumerate(c["mistakes"], 1):
-                lines.append(f"{k}. 我当时：{m['mine']}")
-                if m["right"]:
-                    lines.append(f"   正确：{m['right']}")
-                if m["why"]:
-                    lines.append(f"   为什么：{m['why']}")
-        else:
-            lines.append("这次没有看错，或者没有表态。")
-        if c["chart"]:
-            lines += ["", "命主真实反馈："]
-            if c["feedback"]:
-                for f in c["feedback"]:
-                    lines.append(f"- {f['fact']}" + (f"（{f['check']}）" if f["check"] else ""))
-            else:
-                lines.append("这次没有。")
-        if c["takeaways"]:
-            lines += ["", "记住："] + [f"- {t}" for t in c["takeaways"]]
-        nodes += split_long("\n".join(lines), limit)
-    return nodes
 
 
 def new_summary(sid: int, charts: list[dict], entries: list[dict], start: int, end: int) -> dict:

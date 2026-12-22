@@ -37,7 +37,7 @@ DEFAULT_QUXIANG_PROMPT = "取象要从盘里推出来，再落到现实里。\n-
 CLEAR_WORDS = {"clear", "清空"}
 # kpquiz（kp quiz 也行）和 kp 出题：整理易错点再出一套题，题在 AstrBot 后台的 kp 页面里做
 QUIZ_WORDS = {"quiz", "出题"}
-# kp 总结（kpsummary 也行）：把上次总结之后的看盘记录按盘总结，发合并转发，网页上也能看
+# kp 总结（kpsummary 也行）：把上次总结之后的看盘记录按盘总结，写在网页上，写好了小窗通知一句
 SUMMARY_WORDS = {"总结", "summary"}
 LETTERS = "ABCDE"
 ASK_TASK = """【问小乙】这是我在 kp 错题本里做过的一道题，帮我把它讲透。
@@ -99,7 +99,7 @@ class KpPlugin(Star):
                 logger.info(f"[kp] 错题本：已把现有 kp 历史里的 {n} 轮对话导进学习记录")
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"[kp] 错题本：导入旧历史失败：{type(exc).__name__}: {exc}")
-        self.quiz = QuizService(self.study, self._quiz_provider, self._int, self._notify_text, self._notify_forward)
+        self.quiz = QuizService(self.study, self._quiz_provider, self._int, self._notify_text)
         logger.info(f"[kp] 已加载，白名单 {len(self._whitelist())} 个，数据目录 {data_dir}")
 
     async def terminate(self):
@@ -183,7 +183,7 @@ class KpPlugin(Star):
             await self._say(event, f"kp 总结：{reason}")
             return
         what = f"{info['charts']} 张盘" + ("，还有没带盘的问答" if info.get("other") else "")
-        await self._say(event, f"开始总结：上次总结之后有 {info['count']} 条看盘记录，涉及 {what}。总结好了用合并转发发给你。")
+        await self._say(event, f"开始总结：上次总结之后有 {info['count']} 条看盘记录，涉及 {what}。写好了放到网页的“总结”里，再在小窗通知你。")
 
     # ---------- 回答 ----------
     async def _answer(self, event: AstrMessageEvent, uid: str, question: str) -> None:
