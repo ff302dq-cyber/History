@@ -21,7 +21,9 @@ from .quiz import (
     pick_cards,
 )
 from .study import StudyStore
-from .summary import build_groups, new_summary, summarize_all, summary_notice
+from .quizchart import normalize_chart
+from .summary import (build_groups, new_summary, pillars_key, raw_update, summarize_all, summary_notice,
+                      update_chart, update_notice)
 
 Notify = Callable[[str], Awaitable[None]]
 GRADE_PARALLEL = 4  # 主观题同时批几道
@@ -37,6 +39,7 @@ class QuizService:
         self.job: dict = {"running": False, "kind": "", "step": "", "error": "", "set_id": None}
         self._task: asyncio.Task | None = None
         self._bg: set[asyncio.Task] = set()
+        self._update_lock = asyncio.Lock()  # kp 更新一条一条排队做，不跟出题批改抢
 
     # ---------- 任务 ----------
     def busy(self) -> bool:
@@ -354,6 +357,66 @@ class QuizService:
         self._start("summary", work)
         return "", info
 
+    def _summarized_charts(self) -> list[tuple[str, str]]:
+        """总结过的盘（四柱, 完整盘），最近总结的在前"""
+        out, seen = [], set()
+        for s in sorted(self.store.summaries(), key=lambda x: -int(x.get("created", 0))):
+            for c in s.get("charts", []):
+                key = pillars_key(c.get("chart", ""))
+                if key and key not in seen:
+                    seen.add(key)
+                    out.append((key, c["chart"]))
+        return out
+
+    def start_update(self, uid: str, text: str) -> str:
+        """kp 更新：给总结过的盘补命主反馈。返回给用户的回复"""
+        text = text.strip()
+        if not text:
+            return "kp 更新：后面要跟上新的反馈，比如“kp 更新 辛巳 庚寅 戊申 壬子 命主说2025年换了工作”。"
+        done = self._summarized_charts()
+        key = pillars_key(text)
+        if not key:
+            if len(done) != 1:
+                return "kp 更新：没看出是哪张盘，带上四柱再发一次，比如“kp 更新 辛巳 庚寅 戊申 壬子 命主说2025年换了工作”。"
+            key = done[0][0]
+        chart = next((c for k, c in done if k == key), "")
+        if not chart:
+            # 这张盘还没总结过：记进学习记录，下次 kp 总结会带上
+            raw = normalize_chart(text) or key
+            self.store.add_log(uid, f"命主真实反馈（kp 更新记下的）：{text}", raw, "记下了，下次总结时并进这张盘。")
+            return f"kp 更新：{raw} 还没总结过，这条反馈先记下了，下次“kp 总结”会把它写进这张盘。"
+
+        async def work():
+            async with self._update_lock:
+                items = self._chart_items(chart)
+                try:
+                    up = await update_chart(self._provider(), chart, items, text, self._timeout())
+                except Exception as exc:  # noqa: BLE001
+                    logger.error(f"[kp] 更新总结失败：{type(exc).__name__}: {exc}")
+                    up = raw_update(text)
+                self._save_update(chart, up)  # 存之前重新读一遍，中间别的任务写过也不会被盖掉
+                await self._notify(update_notice(chart, up))
+
+        task = asyncio.create_task(work())
+        self._bg.add(task)
+        task.add_done_callback(self._bg.discard)
+        queued = "，前面还有更新在做，排队中" if self._update_lock.locked() else ""
+        return f"kp 更新：收到，正在把这条反馈并进 {chart} 的总结{queued}，好了小窗通知你。"
+
+    def _chart_items(self, chart: str) -> list[dict]:
+        key = pillars_key(chart)
+        return [c for s in sorted(self.store.summaries(), key=lambda x: int(x.get("created", 0)))
+                for c in s.get("charts", []) if pillars_key(c.get("chart", "")) == key]
+
+    def _save_update(self, chart: str, up: dict) -> None:
+        key = pillars_key(chart)
+        for s in sorted(self.store.summaries(), key=lambda x: -int(x.get("created", 0))):
+            for c in s.get("charts", []):
+                if pillars_key(c.get("chart", "")) == key:
+                    c.setdefault("updates", []).append(up)
+                    self.store.add_summary(s)
+                    return
+
     def summary_board(self) -> dict:
         """网页用：所有总结过的盘，同一张盘的几次总结合在一起，最近聊过的在前"""
         by: dict[str, dict] = {}
@@ -366,7 +429,8 @@ class QuizService:
                 item = {k: v for k, v in c.items() if k != "info"}
                 item["summary_id"], item["summary_created"] = s["id"], s.get("created", 0)
                 g["items"].append(item)
-                g["last_t"] = max(g["last_t"], int(c.get("last_t") or s.get("created", 0)))
+                g["last_t"] = max([g["last_t"], int(c.get("last_t") or s.get("created", 0))]
+                                  + [int(u.get("t", 0)) for u in c.get("updates", [])])
         for g in by.values():
             g["items"].sort(key=lambda x: -int(x.get("summary_created", 0)))
         charts = sorted((g for k, g in by.items() if k), key=lambda g: -g["last_t"])
@@ -416,3 +480,4 @@ class QuizService:
             q["card_topics"] = [cards[c] for c in q.get("cards", []) if c in cards]
             q["in_notebook"] = self.store.note_key(sid, q["id"]) in notes
         return s
+

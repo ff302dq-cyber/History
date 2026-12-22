@@ -12,7 +12,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from .quiz import QuizError, ask_json, clean
-from .quizchart import chart_pack, normalize_chart
+from .quizchart import GZ_RE, chart_pack, normalize_chart
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 FOLLOW_GAP = 12 * 3600      # 没带盘的追问，离上一张盘多久以内还算这张盘的
@@ -167,3 +167,65 @@ def new_summary(sid: int, charts: list[dict], entries: list[dict], start: int, e
         "id": sid, "created": int(time.time()), "count": end - start, "from_index": start, "to_index": end,
         "from_t": min(times) if times else 0, "to_t": max(times) if times else 0, "charts": charts,
     }
+
+
+# ---------- kp 更新：总结过的盘后来又有了命主反馈 ----------
+UPDATE_TASK = """用户之前总结过下面这张盘，现在又拿到了命主的新反馈，请把新反馈并进这张盘的复盘笔记。
+
+- feedback：把新反馈拆成一条一条，一条都不能漏；之前总结里“已有反馈”记过的不要重复写。每条写 fact（反馈内容，保留原话里的年份、人物、事情）和 check（这条反馈印证或推翻了之前哪个判断，对不上就空着）。
+- mistakes：之前总结里用户自己的判断，被这次反馈证明不对的。每条写 mine（用户当时的判断）、right（按反馈和盘应该怎么看）、why（落到盘上哪一处）。没有就给空列表。
+- note：这次反馈对之前的看法意味着什么，几句话，用盲派的说法。
+- takeaways：从这次反馈学到的一两点，没有就给空列表。
+
+只根据之前的总结和新反馈写，不补充，不推测。
+只输出：{"feedback": [{"fact": "", "check": ""}], "mistakes": [{"mine": "", "right": "", "why": ""}], "note": "", "takeaways": [""]}"""
+
+
+def pillars_key(text: str) -> str:
+    """取文字里的四柱，月干时干按五虎遁五鼠遁规整，只比四柱不比乾坤。没有四柱返回空字符串"""
+    gz = GZ_RE.findall(str(text or ""))
+    if len(gz) < 4:
+        return ""
+    norm = normalize_chart(" ".join(gz[:4]) + " 乾造")
+    return " ".join((norm or " ".join(gz[:4])).split()[:4])
+
+
+def _old_summary_text(items: list[dict]) -> str:
+    out = []
+    for c in items:
+        out.append(f"【{_day(c.get('last_t', 0))} 前的总结】")
+        if c.get("overview"):
+            out.append("看法：" + c["overview"])
+        for m in c.get("mistakes", []):
+            out.append(f"看错：{m.get('mine', '')}（正确：{m.get('right', '')}）")
+        for f in c.get("feedback", []) + [x for u in c.get("updates", []) for x in u.get("feedback", [])]:
+            out.append("已有反馈：" + f.get("fact", ""))
+    return "\n".join(out)
+
+
+async def update_chart(provider: Any, chart: str, items: list[dict], text: str, timeout: int) -> dict:
+    prompt = f"{UPDATE_TASK}\n\n这张盘：{chart}\n\n【之前的总结】\n{_old_summary_text(items)}\n\n【新反馈，用户原话】\n{text}"
+    data = await ask_json(provider, prompt, timeout)
+    feedback = _list(data, "feedback", ("fact", "check"))
+    if not feedback:  # 反馈一条都不能丢：模型没拆出来就把原话整条记上
+        feedback = [{"fact": text, "check": ""}]
+    return {
+        "t": int(time.time()), "text": text, "note": clean(data.get("note")), "feedback": feedback,
+        "mistakes": _list(data, "mistakes", ("mine", "right", "why")),
+        "takeaways": [clean(x) for x in (data.get("takeaways") or []) if clean(x)],
+    }
+
+
+def raw_update(text: str) -> dict:
+    """模型出错时也把原话存下，反馈不丢"""
+    return {"t": int(time.time()), "text": text, "note": "", "feedback": [{"fact": text, "check": ""}],
+            "mistakes": [], "takeaways": [], "raw": True}
+
+
+def update_notice(chart: str, up: dict) -> str:
+    if up.get("raw"):
+        return (f"kp 总结更新：{chart} 的新反馈已经原样记上了，但模型没分析成功。\n"
+                "去 AstrBot 后台 kp 错题本页面的“总结”里看。")
+    more = f"，新发现看错 {len(up['mistakes'])} 处" if up["mistakes"] else ""
+    return (f"kp 总结更新好了：{chart} 加了 {len(up['feedback'])} 条命主真实反馈{more}。\n"
+            "去 AstrBot 后台 kp 错题本页面的“总结”里看。")

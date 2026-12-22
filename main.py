@@ -26,7 +26,7 @@ from .core.search import WebSearcher
 from .core.study import StudyStore
 
 PLUGIN_NAME = "astrbot_plugin_kp"
-VERSION = "2.7"
+VERSION = "2.8"
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 # 比消息合并插件（200000）等所有已知插件都高，保证最先拿到 kp 消息
 KP_PRIORITY = 1_000_000_000
@@ -39,6 +39,8 @@ CLEAR_WORDS = {"clear", "清空"}
 QUIZ_WORDS = {"quiz", "出题"}
 # kp 总结（kpsummary 也行）：把上次总结之后的看盘记录按盘总结，写在网页上，写好了小窗通知一句
 SUMMARY_WORDS = {"总结", "summary"}
+# kp 更新 新反馈（kp 反馈 也行）：给总结过的盘补命主真实反馈，后台并进总结，好了小窗通知
+UPDATE_RE = re.compile(r"^(?:更新|反馈|update)(?:[\s:：,，]+|$)(.*)$", re.S | re.I)
 LETTERS = "ABCDE"
 ASK_TASK = """【问小乙】这是我在 kp 错题本里做过的一道题，帮我把它讲透。
 请讲清楚：这道题考的是什么；正确的思路一步一步怎么走，每一步落在盘里或规则里的哪一处；我的答案对在哪、错在哪（答对了也说说还能想得更深的地方）；以后遇到类似的情况怎么判断，容易和什么搞混。
@@ -157,6 +159,12 @@ class KpPlugin(Star):
 
         if question.lower() in SUMMARY_WORDS:
             await self._start_summary(event)
+            return
+
+        m = UPDATE_RE.match(question)
+        if m:
+            reply = self.quiz.start_update(uid, m.group(1)) if self.quiz else "kp 更新还没准备好，稍后再试。"
+            await self._say(event, reply)
             return
 
         lock = self._locks.setdefault(uid, asyncio.Lock())

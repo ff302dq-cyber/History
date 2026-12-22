@@ -455,14 +455,33 @@ async function loadTabData() {
 }
 
 // ---------- 总结过的盘 ----------
+function fmtDay(sec) {
+  const d = new Date(sec * 1000);
+  return `${d.getMonth() + 1}月${d.getDate()}日`;
+}
+
+function mistakeHtml(m, k) {
+  return `<div class="answer-box mine wrong"><span class="label">第 ${k + 1} 处</span><span class="pre">我当时：${esc(m.mine)}${m.right ? `\n正确：${esc(m.right)}` : ""}${m.why ? `\n为什么：${esc(m.why)}` : ""}</span></div>`;
+}
+
+function updateHtml(u) {
+  return `<div class="update">
+    <div class="update-head">${fmtTime(u.t)} 补的反馈</div>
+    <div class="answer-box"><span class="label">原话</span><span class="pre">${esc(u.text)}</span></div>
+    ${u.note ? `<div class="answer-box"><span class="label">这条反馈说明什么</span><span class="pre">${esc(u.note)}</span></div>` : ""}
+    ${u.raw ? `<p class="sub">模型这次没分析成功，原话先记下了。</p>` : ""}
+    ${(u.mistakes || []).length ? `<div class="row"><span class="label">新发现看错的地方</span></div>${u.mistakes.map(mistakeHtml).join("")}` : ""}
+    ${(u.takeaways || []).length ? `<div class="answer-box"><span class="label">记住</span><span class="pre">${u.takeaways.map(esc).join("\n")}</span></div>` : ""}
+  </div>`;
+}
+
 function sumItemHtml(it, open) {
   const mistakes = (it.mistakes || []).length
-    ? it.mistakes
-        .map(
-          (m, k) => `<div class="answer-box mine wrong"><span class="label">第 ${k + 1} 处</span><span class="pre">我当时：${esc(m.mine)}${m.right ? `\n正确：${esc(m.right)}` : ""}${m.why ? `\n为什么：${esc(m.why)}` : ""}</span></div>`,
-        )
-        .join("")
+    ? it.mistakes.map(mistakeHtml).join("")
     : `<p class="sub">这次没有看错，或者没有表态。</p>`;
+  const updates = (it.updates || []).length
+    ? `<div class="row"><span class="label">后来补的反馈</span></div>${it.updates.map(updateHtml).join("")}`
+    : "";
   const takeaways = (it.takeaways || []).length
     ? `<div class="answer-box"><span class="label">记住</span><span class="pre">${it.takeaways.map(esc).join("\n")}</span></div>`
     : "";
@@ -472,6 +491,7 @@ function sumItemHtml(it, open) {
     <div class="row"><span class="label">我错的地方</span></div>
     ${mistakes}
     ${takeaways}
+    ${updates}
   </details>`;
 }
 
@@ -484,14 +504,17 @@ function sumsHtml(data) {
   }</button>`;
   const charts = data.charts || [];
   if (!charts.length && !data.other) {
-    return `${btn}<p class="empty">还没有总结过。<br>私聊发“kp 总结”或者点上面的按钮，把看过的盘整理一遍。</p>`;
+    return `${btn}<p class="empty">还没有总结过。<br>私聊发“kp 总结”或者点上面的按钮，把看过的盘整理一遍。<br>之后有新的命主反馈，私聊发“kp 更新 四柱 反馈内容”就能并进去。</p>`;
   }
   const cards = charts
     .map((g) => {
-      const feedback = g.items.flatMap((it) => (it.feedback || []).map((f) => ({ ...f, when: it.last_t || it.summary_created })));
+      const feedback = g.items.flatMap((it) => [
+        ...(it.feedback || []),
+        ...(it.updates || []).flatMap((u) => (u.feedback || []).map((f) => ({ ...f, added: u.t }))),
+      ]);
       const fb = feedback.length
         ? `<div class="feedback"><span class="label">命主真实反馈</span>${feedback
-            .map((f) => `<div class="fb-line"><span class="pre">${esc(f.fact)}</span>${f.check ? `<small>${esc(f.check)}</small>` : ""}</div>`)
+            .map((f) => `<div class="fb-line"><span class="pre">${esc(f.fact)}</span>${f.added ? `<em class="fb-added">${fmtDay(f.added)}补</em>` : ""}${f.check ? `<small>${esc(f.check)}</small>` : ""}</div>`)
             .join("")}</div>`
         : "";
       return `<div class="card">

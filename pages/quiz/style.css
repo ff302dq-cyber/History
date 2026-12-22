@@ -939,6 +939,31 @@ details.xiaoyi[open] summary::after {
   font-size: 12px;
 }
 
+.fb-added {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--lime-soft);
+  color: var(--lime-ink);
+  font-size: 11px;
+  font-style: normal;
+  font-weight: 700;
+}
+
+.update {
+  margin-top: 8px;
+  border-left: 3px solid var(--lime);
+  padding-left: 10px;
+}
+
+.update-head {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--lime-ink);
+  margin-bottom: 4px;
+}
+
 details.sum-item {
   margin-top: 12px;
   border-top: 1px solid var(--line);
