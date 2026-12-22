@@ -265,7 +265,12 @@ button:disabled {
 /* ---------- 列表 ---------- */
 .list {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 12px;
+}
+
+.list > * {
+  min-width: 0;
 }
 
 .set-item {
@@ -901,6 +906,50 @@ details.xiaoyi[open] summary::after {
   border-radius: 12px;
   padding: 10px 12px;
   margin-bottom: 10px;
+}
+
+/* ---------- 总结 ---------- */
+.feedback {
+  margin-top: 12px;
+  border-radius: 14px;
+  background: var(--yellow-soft);
+  padding: 10px 12px;
+}
+
+.feedback .label {
+  display: block;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 700;
+  margin-bottom: 4px;
+}
+
+.fb-line {
+  padding: 4px 0;
+  border-top: 1px dashed var(--line);
+}
+
+.fb-line:first-of-type {
+  border-top: 0;
+}
+
+.fb-line small {
+  display: block;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+details.sum-item {
+  margin-top: 12px;
+  border-top: 1px solid var(--line);
+  padding-top: 8px;
+}
+
+details.sum-item summary {
+  cursor: pointer;
+  font-weight: 700;
+  color: var(--lime-ink);
+  padding: 4px 0;
 }
 
 /* ---------- 提示 ---------- */

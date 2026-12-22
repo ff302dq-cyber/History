@@ -4,6 +4,7 @@
 - cards.json：易错点卡片。
 - sets/<编号>.json：一套套的题。
 - notebook.json：错题本。点过“问小乙”的题连同小乙的讲解存在这里。
+- summaries.json：kp 总结。每次总结一份，按盘记着看法、看错的地方、命主真实反馈。
 - state.json：整理到学习记录第几条、编号计数、旧历史是否已导入。
 """
 
@@ -49,6 +50,7 @@ class StudyStore:
         self.cards_path = self.root / "cards.json"
         self.state_path = self.root / "state.json"
         self.notebook_path = self.root / "notebook.json"
+        self.summaries_path = self.root / "summaries.json"
 
     # ---------- 状态 ----------
     def state(self) -> dict:
@@ -58,6 +60,8 @@ class StudyStore:
         data.setdefault("imported", False)
         data.setdefault("next_card", 1)
         data.setdefault("next_set", 1)
+        data.setdefault("summary_cursor", 0)  # 总结到学习记录第几条，和出题的 cursor 各管各的
+        data.setdefault("next_summary", 1)
         return data
 
     def save_state(self, data: dict) -> None:
@@ -159,3 +163,13 @@ class StudyStore:
         notes = [n for n in self.notebook() if n.get("key") != entry["key"]]
         notes.append(entry)
         _write_json(self.notebook_path, notes)
+
+    # ---------- 总结 ----------
+    def summaries(self) -> list[dict]:
+        data = _read_json(self.summaries_path, [])
+        return [x for x in data if isinstance(x, dict) and "id" in x] if isinstance(data, list) else []
+
+    def add_summary(self, summary: dict) -> None:
+        items = [x for x in self.summaries() if x.get("id") != summary["id"]]
+        items.append(summary)
+        _write_json(self.summaries_path, items)

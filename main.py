@@ -26,7 +26,7 @@ from .core.search import WebSearcher
 from .core.study import StudyStore
 
 PLUGIN_NAME = "astrbot_plugin_kp"
-VERSION = "2.6"
+VERSION = "2.7"
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 # 比消息合并插件（200000）等所有已知插件都高，保证最先拿到 kp 消息
 KP_PRIORITY = 1_000_000_000
@@ -37,6 +37,8 @@ DEFAULT_QUXIANG_PROMPT = "取象要从盘里推出来，再落到现实里。\n-
 CLEAR_WORDS = {"clear", "清空"}
 # kpquiz（kp quiz 也行）和 kp 出题：整理易错点再出一套题，题在 AstrBot 后台的 kp 页面里做
 QUIZ_WORDS = {"quiz", "出题"}
+# kp 总结（kpsummary 也行）：把上次总结之后的看盘记录按盘总结，发合并转发，网页上也能看
+SUMMARY_WORDS = {"总结", "summary"}
 LETTERS = "ABCDE"
 ASK_TASK = """【问小乙】这是我在 kp 错题本里做过的一道题，帮我把它讲透。
 请讲清楚：这道题考的是什么；正确的思路一步一步怎么走，每一步落在盘里或规则里的哪一处；我的答案对在哪、错在哪（答对了也说说还能想得更深的地方）；以后遇到类似的情况怎么判断，容易和什么搞混。
@@ -97,7 +99,7 @@ class KpPlugin(Star):
                 logger.info(f"[kp] 错题本：已把现有 kp 历史里的 {n} 轮对话导进学习记录")
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"[kp] 错题本：导入旧历史失败：{type(exc).__name__}: {exc}")
-        self.quiz = QuizService(self.study, self._quiz_provider, self._int, self._notify_text)
+        self.quiz = QuizService(self.study, self._quiz_provider, self._int, self._notify_text, self._notify_forward)
         logger.info(f"[kp] 已加载，白名单 {len(self._whitelist())} 个，数据目录 {data_dir}")
 
     async def terminate(self):
@@ -153,6 +155,10 @@ class KpPlugin(Star):
             await self._start_quiz(event)
             return
 
+        if question.lower() in SUMMARY_WORDS:
+            await self._start_summary(event)
+            return
+
         lock = self._locks.setdefault(uid, asyncio.Lock())
         async with lock:
             await self._answer(event, uid, question)
@@ -167,6 +173,17 @@ class KpPlugin(Star):
             await self._say(event, f"kp 出题：{reason}")
         else:
             await self._say(event, "开始出题了：先整理新的易错点，再出一套题，大概一两分钟，出好了告诉你。")
+
+    async def _start_summary(self, event: AstrMessageEvent) -> None:
+        if self.quiz is None:
+            await self._say(event, "kp 总结还没准备好，稍后再试。")
+            return
+        reason, info = self.quiz.start_summary()
+        if reason:
+            await self._say(event, f"kp 总结：{reason}")
+            return
+        what = f"{info['charts']} 张盘" + ("，还有没带盘的问答" if info.get("other") else "")
+        await self._say(event, f"开始总结：上次总结之后有 {info['count']} 条看盘记录，涉及 {what}。总结好了用合并转发发给你。")
 
     # ---------- 回答 ----------
     async def _answer(self, event: AstrMessageEvent, uid: str, question: str) -> None:
@@ -496,6 +513,8 @@ class KpPlugin(Star):
             ("/cards/<cid>/delete", self.web_card_delete, ["POST"], "kp 错题本：删掉一条易错点"),
             ("/sets/<sid>/ask/<qid>", self.web_ask, ["POST"], "kp 错题本：问小乙"),
             ("/notebook", self.web_notebook, ["GET"], "kp 错题本：错题本"),
+            ("/summaries", self.web_summaries, ["GET"], "kp 错题本：总结过的盘"),
+            ("/summarize", self.web_summarize, ["POST"], "kp 错题本：总结新的看盘记录"),
         ]
         try:
             for path, handler, methods, desc in routes:
@@ -564,6 +583,17 @@ class KpPlugin(Star):
             return error_response("插件还没初始化好", status_code=503)
         notes = sorted(self.study.notebook(), key=lambda x: -int(x.get("created", 0)))
         return json_response({"notes": notes})
+
+    async def web_summaries(self):
+        if self.quiz is None:
+            return error_response("插件还没初始化好", status_code=503)
+        return json_response(self.quiz.summary_board())
+
+    async def web_summarize(self):
+        if self.quiz is None:
+            return error_response("插件还没初始化好", status_code=503)
+        reason, info = self.quiz.start_summary()
+        return error_response(reason, status_code=409) if reason else json_response({"job": self.quiz.job, **info})
 
     async def web_card_delete(self, cid: str):
         if self.study is None or not self.study.delete_card(str(cid)):

@@ -21,6 +21,7 @@ from .quiz import (
     pick_cards,
 )
 from .study import StudyStore
+from .summary import build_groups, new_summary, summarize_all, summary_nodes
 
 Notify = Callable[[str], Awaitable[None]]
 GRADE_PARALLEL = 4  # 主观题同时批几道
@@ -28,11 +29,12 @@ GRADE_PARALLEL = 4  # 主观题同时批几道
 
 class QuizService:
     def __init__(self, store: StudyStore, get_provider: Callable[[], Any], get_int: Callable[[str, int], int],
-                 notify: Notify | None = None):
+                 notify: Notify | None = None, notify_forward: Callable[[list[str]], Awaitable[None]] | None = None):
         self.store = store
         self._get_provider = get_provider
         self._get_int = get_int
         self._notify_fn = notify
+        self._forward_fn = notify_forward
         self.job: dict = {"running": False, "kind": "", "step": "", "error": "", "set_id": None}
         self._task: asyncio.Task | None = None
         self._bg: set[asyncio.Task] = set()
@@ -316,6 +318,69 @@ class QuizService:
         self._update_cards(s, s["questions"])
         self.store.save_set(s)
 
+    # ---------- kp 总结 ----------
+    def summary_pending(self) -> int:
+        return max(len(self.store.log_entries()) - int(self.store.state().get("summary_cursor", 0)), 0)
+
+    def start_summary(self) -> tuple[str, dict]:
+        """返回（不能开工的原因, 这次要总结多少条、几张盘）。原因为空表示已开工"""
+        if self.busy():
+            return "后台还有任务在跑（出题、批改或者上一次总结），等它跑完再总结", {}
+        entries = self.store.log_entries()
+        start = int(self.store.state().get("summary_cursor", 0))
+        end = len(entries)
+        if start >= end:
+            return "上次总结之后还没有新的看盘记录", {}
+        groups = build_groups(entries, start)
+        info = {"count": end - start, "charts": len([c for c in groups if c]), "other": "" in groups}
+
+        async def work():
+            try:
+                provider = self._provider()
+                charts = await summarize_all(provider, entries, start, self._timeout(), self._step)
+            except Exception as exc:
+                await self._notify(f"kp 总结没成功：{exc}\n记录都还在，下次总结会从同一个地方接着来。")
+                raise
+            st = self.store.state()
+            sid = int(st.get("next_summary", 1))
+            summary = new_summary(sid, charts, entries, start, end)
+            self.store.add_summary(summary)
+            st["next_summary"] = sid + 1
+            st["summary_cursor"] = end  # 下次从这里往后总结，不和这次重合
+            self.store.save_state(st)
+            self.job["summary_id"] = sid
+            self._step("总结好了")
+            nodes = summary_nodes(summary, max(self._get_int("node_max_chars", 3000), 500))
+            try:
+                if not self._forward_fn:
+                    raise RuntimeError("没有合并转发通道")
+                await self._forward_fn(nodes)
+            except Exception as exc:  # noqa: BLE001
+                logger.error(f"[kp] 总结的合并转发没发出去：{type(exc).__name__}: {exc}")
+                await self._notify(f"kp 总结好了，但合并转发没发出去（{str(exc)[:100]}），去 AstrBot 后台 kp 错题本页面的“总结”里看。")
+
+        self._start("summary", work)
+        return "", info
+
+    def summary_board(self) -> dict:
+        """网页用：所有总结过的盘，同一张盘的几次总结合在一起，最近聊过的在前"""
+        by: dict[str, dict] = {}
+        for s in self.store.summaries():
+            for c in s.get("charts", []):
+                key = c.get("chart") or ""
+                g = by.setdefault(key, {"chart": key, "info": {}, "items": [], "last_t": 0})
+                if c.get("info"):
+                    g["info"] = c["info"]
+                item = {k: v for k, v in c.items() if k != "info"}
+                item["summary_id"], item["summary_created"] = s["id"], s.get("created", 0)
+                g["items"].append(item)
+                g["last_t"] = max(g["last_t"], int(c.get("last_t") or s.get("created", 0)))
+        for g in by.values():
+            g["items"].sort(key=lambda x: -int(x.get("summary_created", 0)))
+        charts = sorted((g for k, g in by.items() if k), key=lambda g: -g["last_t"])
+        return {"charts": charts, "other": by.get(""), "pending": self.summary_pending(),
+                "count": len(self.store.summaries())}
+
     # ---------- 给网页的数据 ----------
     def _rescue_stuck(self) -> None:
         """批改中途 AstrBot 重启的话，那套题会一直停在批改中：没任务在跑时把它收尾，没批的标成未批改"""
@@ -339,7 +404,8 @@ class QuizService:
             "total": len(s.get("questions", [])), "score": s.get("score"),
         } for s in reversed(self.store.all_sets())]
         return {"cards": len(self.store.cards()), "records": log_n, "pending": max(log_n - st["cursor"], 0),
-                "notes": len(self.store.notebook()), "sets": sets, "job": self.job}
+                "notes": len(self.store.notebook()), "summary_pending": max(log_n - int(st.get("summary_cursor", 0)), 0),
+                "sets": sets, "job": self.job}
 
     def public_set(self, sid: int) -> dict | None:
         self._rescue_stuck()

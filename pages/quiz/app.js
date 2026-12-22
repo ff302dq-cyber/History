@@ -15,6 +15,7 @@ const state = {
   overview: null,
   cards: null,
   notes: null,
+  summaries: null,
   set: null,
   index: 0,
   answers: {},
@@ -303,6 +304,8 @@ const api = {
   deleteCard: (id) => bridge.apiPost(`quiz/cards/${id}/delete`, {}),
   ask: (sid, qid) => bridge.apiPost(`quiz/sets/${sid}/ask/${qid}`, {}),
   notebook: () => bridge.apiGet("quiz/notebook"),
+  summaries: () => bridge.apiGet("quiz/summaries"),
+  summarize: () => bridge.apiPost("quiz/summarize", {}),
 };
 
 // ---------- 轮询后台任务 ----------
@@ -335,6 +338,15 @@ function startPolling() {
 
 async function onJobFinished(job) {
   if (job.error) toast(job.error);
+  if (job.kind === "summary" && !job.error) {
+    toast("总结好了，也用合并转发发到 QQ 小窗了");
+    if (state.view === "home") {
+      state.tab = "sums";
+      state.summaries = null;
+      await refreshHome();
+      return;
+    }
+  }
   if (job.kind === "generate" && !job.error && job.set_id) {
     toast(`第 ${job.set_id} 套题出好了`);
     if (state.view === "home") {
@@ -360,7 +372,7 @@ function updateJobBox(job) {
 
 function jobHtml(job) {
   if (job && job.running) {
-    const what = job.kind === "grade" ? "批改中" : "出题中";
+    const what = { grade: "批改中", summary: "总结中" }[job.kind] || "出题中";
     return `<div class="job" id="job-box"><div class="spinner"></div><div><b>${what}</b><br><span class="sub">${esc(job.step || "")}</span></div></div>`;
   }
   if (job && job.error && job.kind === "generate") {
@@ -401,7 +413,7 @@ function renderHome() {
     </section>
     <button class="big-btn" id="gen" ${running ? "disabled" : ""}>出一套新题</button>
     ${jobHtml(o.job)}
-    <div class="tabs">${tab("sets", "套题")}${tab("notes", "错题本")}${tab("cards", "易错点")}</div>
+    <div class="tabs">${tab("sets", "套题")}${tab("notes", "错题本")}${tab("cards", "易错点")}${tab("sums", "总结")}</div>
     <div class="list" id="list">${listHtml()}</div>
   `;
   document.getElementById("gen").onclick = generate;
@@ -410,6 +422,7 @@ function renderHome() {
       state.tab = b.dataset.tab;
       state.cards = null;
       state.notes = null;
+      state.summaries = null;
       renderHome();
       await loadTabData();
       if (state.view === "home") {
@@ -424,6 +437,7 @@ function renderHome() {
 function listHtml() {
   if (state.tab === "cards") return cardsHtml(state.cards);
   if (state.tab === "notes") return notesHtml(state.notes);
+  if (state.tab === "sums") return sumsHtml(state.summaries);
   return setsHtml((state.overview || {}).sets);
 }
 
@@ -431,10 +445,82 @@ async function loadTabData() {
   try {
     if (state.tab === "cards") state.cards = (await api.cards()).cards || [];
     if (state.tab === "notes") state.notes = (await api.notebook()).notes || [];
+    if (state.tab === "sums") state.summaries = await api.summaries();
   } catch (err) {
+    if (state.tab === "sums") state.summaries = { charts: [], other: null, pending: 0 };
     if (state.tab === "cards") state.cards = [];
     if (state.tab === "notes") state.notes = [];
     toast(errText(err));
+  }
+}
+
+// ---------- 总结过的盘 ----------
+function sumItemHtml(it, open) {
+  const mistakes = (it.mistakes || []).length
+    ? it.mistakes
+        .map(
+          (m, k) => `<div class="answer-box mine wrong"><span class="label">第 ${k + 1} 处</span><span class="pre">我当时：${esc(m.mine)}${m.right ? `\n正确：${esc(m.right)}` : ""}${m.why ? `\n为什么：${esc(m.why)}` : ""}</span></div>`,
+        )
+        .join("")
+    : `<p class="sub">这次没有看错，或者没有表态。</p>`;
+  const takeaways = (it.takeaways || []).length
+    ? `<div class="answer-box"><span class="label">记住</span><span class="pre">${it.takeaways.map(esc).join("\n")}</span></div>`
+    : "";
+  return `<details class="sum-item" ${open ? "open" : ""}>
+    <summary>${fmtTime(it.summary_created)} 的总结<span class="sub">　聊了 ${it.count} 段</span></summary>
+    ${it.overview ? `<div class="answer-box"><span class="label">${it.chart ? "这张盘的看法" : "聊了什么"}</span><span class="pre">${esc(it.overview)}</span></div>` : ""}
+    <div class="row"><span class="label">我错的地方</span></div>
+    ${mistakes}
+    ${takeaways}
+  </details>`;
+}
+
+function sumsHtml(data) {
+  if (data === null || data === undefined) return `<p class="loading">正在打开总结……</p>`;
+  const running = state.overview && state.overview.job && state.overview.job.running;
+  const pending = data.pending || 0;
+  const btn = `<button class="big-btn soft" id="summarize" ${pending && !running ? "" : "disabled"}>${
+    pending ? `总结新的看盘记录（${pending} 条）` : "上次总结之后还没有新记录"
+  }</button>`;
+  const charts = data.charts || [];
+  if (!charts.length && !data.other) {
+    return `${btn}<p class="empty">还没有总结过。<br>私聊发“kp 总结”或者点上面的按钮，把看过的盘整理一遍。</p>`;
+  }
+  const cards = charts
+    .map((g) => {
+      const feedback = g.items.flatMap((it) => (it.feedback || []).map((f) => ({ ...f, when: it.last_t || it.summary_created })));
+      const fb = feedback.length
+        ? `<div class="feedback"><span class="label">命主真实反馈</span>${feedback
+            .map((f) => `<div class="fb-line"><span class="pre">${esc(f.fact)}</span>${f.check ? `<small>${esc(f.check)}</small>` : ""}</div>`)
+            .join("")}</div>`
+        : "";
+      return `<div class="card">
+        <div class="q-head"><span class="q-no">${esc(g.chart)}</span></div>
+        <div class="sub">总结过 ${g.items.length} 次，最近聊到 ${fmtTime(g.last_t)}</div>
+        ${chartHtml(g.chart, g.info)}
+        ${fb}
+        ${g.items.map((it, k) => sumItemHtml(it, k === 0)).join("")}
+      </div>`;
+    })
+    .join("");
+  const other = data.other
+    ? `<div class="card"><div class="q-head"><span class="q-no">没带盘的问答</span></div>${data.other.items.map((it, k) => sumItemHtml(it, k === 0)).join("")}</div>`
+    : "";
+  return btn + cards + other;
+}
+
+async function summarize() {
+  const b = document.getElementById("summarize");
+  if (b) b.disabled = true;
+  try {
+    const res = await api.summarize();
+    if (state.overview) state.overview.job = res.job;
+    updateJobBox(res.job);
+    toast(`开始总结 ${res.count} 条记录，好了会发 QQ 小窗`);
+    startPolling();
+  } catch (err) {
+    toast(errText(err));
+    if (b) b.disabled = false;
   }
 }
 
@@ -513,6 +599,8 @@ function cardsHtml(cards) {
 function bindList() {
   app.querySelectorAll("[data-set]").forEach((b) => (b.onclick = () => openSet(Number(b.dataset.set))));
   app.querySelectorAll("[data-del]").forEach((b) => (b.onclick = () => deleteCard(b.dataset.del)));
+  const sb = document.getElementById("summarize");
+  if (sb) sb.onclick = summarize;
 }
 
 async function deleteCard(id) {
