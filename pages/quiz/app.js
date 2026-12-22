@@ -504,7 +504,7 @@ function sumsHtml(data) {
   }</button>`;
   const charts = data.charts || [];
   if (!charts.length && !data.other) {
-    return `${btn}<p class="empty">还没有总结过。<br>私聊发“kp 总结”或者点上面的按钮，把看过的盘整理一遍。<br>之后有新的命主反馈，私聊发“kp 更新 四柱 反馈内容”就能并进去。</p>`;
+    return `${btn}<p class="empty">还没有总结过。<br>私聊发“kp 总结”或者点上面的按钮，把看过的盘整理一遍。<br>之后有新的命主反馈，私聊发“kp 盘号 更新 反馈内容”就能并进去，盘号在看盘回复的开头。</p>`;
   }
   const cards = charts
     .map((g) => {
@@ -518,7 +518,7 @@ function sumsHtml(data) {
             .join("")}</div>`
         : "";
       return `<div class="card">
-        <div class="q-head"><span class="q-no">${esc(g.chart)}</span></div>
+        <div class="q-head"><span class="q-no">${g.no ? `${g.no} 号盘` : "盘"}</span><span class="chip type">${esc(g.chart)}</span></div>
         <div class="sub">总结过 ${g.items.length} 次，最近聊到 ${fmtTime(g.last_t)}</div>
         ${chartHtml(g.chart, g.info)}
         ${fb}

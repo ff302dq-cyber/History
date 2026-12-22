@@ -5,6 +5,7 @@
 - sets/<编号>.json：一套套的题。
 - notebook.json：错题本。点过“问小乙”的题连同小乙的讲解存在这里。
 - summaries.json：kp 总结。每次总结一份，按盘记着看法、看错的地方、命主真实反馈。
+- charts.json：盘号登记。每张看过的盘一个编号，第一次出现时发号，“kp 编号 更新”靠它找盘。
 - state.json：整理到学习记录第几条、编号计数、旧历史是否已导入。
 """
 
@@ -15,6 +16,8 @@ import os
 import re
 import time
 from pathlib import Path
+
+from .quizchart import normalize_chart
 
 CHART_RE = re.compile(r"- 四柱：(\S{2} \S{2} \S{2} \S{2})（(乾造|坤造)）")
 CHART_MARK = "\n\n【这张盘】"
@@ -51,6 +54,7 @@ class StudyStore:
         self.state_path = self.root / "state.json"
         self.notebook_path = self.root / "notebook.json"
         self.summaries_path = self.root / "summaries.json"
+        self.book = ChartBook(self.root / "charts.json")
 
     # ---------- 状态 ----------
     def state(self) -> dict:
@@ -173,3 +177,60 @@ class StudyStore:
         items = [x for x in self.summaries() if x.get("id") != summary["id"]]
         items.append(summary)
         _write_json(self.summaries_path, items)
+
+
+def chart_key(chart: str) -> str:
+    """同一张盘的统一写法：“四柱 乾造/坤造”，月干时干按五虎遁五鼠遁规整"""
+    return normalize_chart(chart) or " ".join(str(chart or "").split())
+
+
+class ChartBook:
+    """盘号登记：每张盘一个编号，从 1 开始，发出去就不变"""
+
+    def __init__(self, path: Path):
+        self.path = path
+
+    def _load(self) -> dict:
+        data = _read_json(self.path, {})
+        data = data if isinstance(data, dict) else {}
+        data.setdefault("next", 1)
+        data.setdefault("items", [])
+        return data
+
+    def number(self, chart: str, ts: int | None = None) -> tuple[int, bool]:
+        """返回（编号, 是不是这次新发的号）。盘写不出来返回 (0, False)"""
+        key = chart_key(chart)
+        if not key:
+            return 0, False
+        data = self._load()
+        for it in data["items"]:
+            if it.get("chart") == key:
+                return int(it["no"]), False
+        no = int(data["next"])
+        data["items"].append({"no": no, "chart": key, "t": int(ts or time.time())})
+        data["next"] = no + 1
+        _write_json(self.path, data)
+        return no, True
+
+    def find_no(self, chart: str) -> int:
+        key = chart_key(chart)
+        return next((int(it["no"]) for it in self._load()["items"] if it.get("chart") == key), 0)
+
+    def chart_of(self, no: int) -> str:
+        return next((it["chart"] for it in self._load()["items"] if int(it.get("no", 0)) == int(no)), "")
+
+
+def backfill_numbers(store: StudyStore) -> int:
+    """以前聊过、总结过的盘按第一次出现的时间补上编号（已经有号的不动）"""
+    seen = []
+    for e in store.log_entries():
+        if e.get("chart"):
+            seen.append((int(e.get("t") or 0), e["chart"]))
+    for sm in store.summaries():
+        for c in sm.get("charts", []):
+            if c.get("chart"):
+                seen.append((int(c.get("first_t") or sm.get("created", 0)), c["chart"]))
+    n = 0
+    for t, chart in sorted(seen, key=lambda x: x[0]):
+        n += store.book.number(chart, t)[1]
+    return n

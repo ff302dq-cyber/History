@@ -23,10 +23,10 @@ from .core.quizchart import chart_pack, normalize_chart
 from .core.quiz_service import QuizService
 from .core.render import to_nodes
 from .core.search import WebSearcher
-from .core.study import StudyStore
+from .core.study import StudyStore, backfill_numbers
 
 PLUGIN_NAME = "astrbot_plugin_kp"
-VERSION = "2.8"
+VERSION = "2.9"
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 # 比消息合并插件（200000）等所有已知插件都高，保证最先拿到 kp 消息
 KP_PRIORITY = 1_000_000_000
@@ -39,8 +39,10 @@ CLEAR_WORDS = {"clear", "清空"}
 QUIZ_WORDS = {"quiz", "出题"}
 # kp 总结（kpsummary 也行）：把上次总结之后的看盘记录按盘总结，写在网页上，写好了小窗通知一句
 SUMMARY_WORDS = {"总结", "summary"}
-# kp 更新 新反馈（kp 反馈 也行）：给总结过的盘补命主真实反馈，后台并进总结，好了小窗通知
-UPDATE_RE = re.compile(r"^(?:更新|反馈|update)(?:[\s:：,，]+|$)(.*)$", re.S | re.I)
+# kp 编号 更新 反馈内容（更新、反馈都行）：当成一轮对话回答，总结过的盘还在后台把反馈并进总结
+UPDATE_RE = re.compile(r"^(\d{1,6})\s*(?:号盘?)?\s*(?:更新|反馈|update)(?:[\s:：,，]+|$)(.*)$", re.S | re.I)
+# 以前不带编号的写法，现在提示带上编号
+OLD_UPDATE_RE = re.compile(r"^(?:更新|反馈|update)(?:[\s:：,，]+|$)", re.I)
 LETTERS = "ABCDE"
 ASK_TASK = """【问小乙】这是我在 kp 错题本里做过的一道题，帮我把它讲透。
 请讲清楚：这道题考的是什么；正确的思路一步一步怎么走，每一步落在盘里或规则里的哪一处；我的答案对在哪、错在哪（答对了也说说还能想得更深的地方）；以后遇到类似的情况怎么判断，容易和什么搞混。
@@ -101,6 +103,12 @@ class KpPlugin(Star):
                 logger.info(f"[kp] 错题本：已把现有 kp 历史里的 {n} 轮对话导进学习记录")
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"[kp] 错题本：导入旧历史失败：{type(exc).__name__}: {exc}")
+        try:
+            n = backfill_numbers(self.study)
+            if n:
+                logger.info(f"[kp] 给以前看过的 {n} 张盘补上了编号")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[kp] 补盘号失败：{type(exc).__name__}: {exc}")
         self.quiz = QuizService(self.study, self._quiz_provider, self._int, self._notify_text)
         logger.info(f"[kp] 已加载，白名单 {len(self._whitelist())} 个，数据目录 {data_dir}")
 
@@ -161,15 +169,31 @@ class KpPlugin(Star):
             await self._start_summary(event)
             return
 
-        m = UPDATE_RE.match(question)
-        if m:
-            reply = self.quiz.start_update(uid, m.group(1)) if self.quiz else "kp 更新还没准备好，稍后再试。"
-            await self._say(event, reply)
+        if OLD_UPDATE_RE.match(question):
+            await self._say(event, "kp 更新现在要带盘的编号：kp 115 更新 反馈内容。编号在看盘回复的开头，网页“总结”里也有。")
             return
 
         lock = self._locks.setdefault(uid, asyncio.Lock())
         async with lock:
-            await self._answer(event, uid, question)
+            m = UPDATE_RE.match(question)
+            if m:
+                await self._feedback_turn(event, uid, int(m.group(1)), m.group(2).strip())
+            else:
+                await self._answer(event, uid, question)
+
+    async def _feedback_turn(self, event: AstrMessageEvent, uid: str, no: int, content: str) -> None:
+        """kp 编号 更新：命主反馈当成一轮对话回答，能接着追问；总结过的盘同时在后台更新总结"""
+        chart = self.study.book.chart_of(no) if self.study else ""
+        if not chart:
+            await self._say(event, f"kp 没有 {no} 号盘。编号在看盘回复的开头，网页“总结”里也有。")
+            return
+        if not content:
+            await self._say(event, f"kp {no} 更新 后面要跟上命主的反馈内容。")
+            return
+        status = self.quiz.start_update(no, content) if self.quiz else ""
+        status = status or f"{no} 号盘还没总结过，这条反馈下次“kp 总结”会写进去。"
+        question = f"这是 {no} 号盘的命主真实反馈。\n这张盘：{chart}\n反馈：{content}"
+        await self._answer(event, uid, question, lead=f"收到 {no} 号盘的反馈。{status}")
 
     async def _start_quiz(self, event: AstrMessageEvent) -> None:
         if self.quiz is None:
@@ -194,7 +218,7 @@ class KpPlugin(Star):
         await self._say(event, f"开始总结：上次总结之后有 {info['count']} 条看盘记录，涉及 {what}。写好了放到网页的“总结”里，再在小窗通知你。")
 
     # ---------- 回答 ----------
-    async def _answer(self, event: AstrMessageEvent, uid: str, question: str) -> None:
+    async def _answer(self, event: AstrMessageEvent, uid: str, question: str, lead: str = "") -> None:
         try:
             image_urls = await self._collect_images(event)
         except Exception as exc:  # noqa: BLE001
@@ -220,8 +244,19 @@ class KpPlugin(Star):
                 logger.error(f"[kp] 事实包计算失败：{type(exc).__name__}: {exc}", exc_info=True)
                 await self._say(event, f"kp 出错了：事实包没算出来（{type(exc).__name__}）")
                 return
+        # 每张盘一个编号：新盘发新号，回复开头告诉用户
+        no, new = 0, False
+        if facts and facts.chart and self.study is not None:
+            try:
+                no, new = self.study.book.number(facts.chart)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"[kp] 盘号没记上：{type(exc).__name__}: {exc}")
+        if not lead and no:
+            lead = f"当前这个盘的编号是 {no}。" if new else f"这张盘之前看过，编号是 {no}。"
         # 事实包附在这一问后面，连同问题一起记进历史，后面追问时模型还看得到
         full_question = f"{question}\n\n{facts.block}" if facts else question
+        if no:
+            full_question += f"\n（这张盘在用户这里编号 {no} 号）"
 
         pid = str(self.config.get("provider_id", "") or "").strip()
         provider = self.context.get_provider_by_id(pid) if pid else None
@@ -278,6 +313,8 @@ class KpPlugin(Star):
         nodes = to_nodes(answer, self._int("node_max_chars", 3000))
         if nodes and facts and facts.zi_note:
             nodes.insert(0, "提醒：" + facts.zi_note)
+        if nodes and lead:
+            nodes[0] = f"{lead}\n\n{nodes[0]}"
         if not nodes:
             await self._say(event, "kp 出错了：模型的回答整理后是空的。")
             return

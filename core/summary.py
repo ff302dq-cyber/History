@@ -12,7 +12,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from .quiz import QuizError, ask_json, clean
-from .quizchart import GZ_RE, chart_pack, normalize_chart
+from .quizchart import chart_pack, normalize_chart
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 FOLLOW_GAP = 12 * 3600      # 没带盘的追问，离上一张盘多久以内还算这张盘的
@@ -92,8 +92,10 @@ def _list(data: dict, key: str, fields: tuple[str, ...]) -> list[dict]:
     return out
 
 
-async def summarize_group(provider: Any, chart: str, items: list[dict], timeout: int) -> dict:
+async def summarize_group(provider: Any, chart: str, items: list[dict], timeout: int, known: list[str] = ()) -> dict:
     head = f"这张盘：{chart}" if chart else NO_CHART_TASK_NOTE
+    if known:  # 之前总结或更新时已经记下的反馈，这次不要再写一遍
+        head += "\n\n【这张盘之前已经记下的命主真实反馈，不要重复写进 feedback】\n" + "\n".join(f"- {k}" for k in known)
     overview, mistakes, feedback, takeaways = [], [], [], []
     parts = _records_text(items)
     for text in parts:
@@ -104,9 +106,9 @@ async def summarize_group(provider: Any, chart: str, items: list[dict], timeout:
         got = _list(data, "feedback", ("fact", "check"))
         # 第二遍：专门找漏掉的命主反馈
         if chart:
-            known = "\n".join(f"- {f['fact']}" for f in got) or "（还没整理出任何反馈）"
+            had = "\n".join(f"- {x}" for x in [*known, *(f["fact"] for f in got)]) or "（还没整理出任何反馈）"
             try:
-                more = await ask_json(provider, f"{FEEDBACK_CHECK}\n\n【已经整理的反馈】\n{known}\n\n【原始对话】\n{text}", timeout)
+                more = await ask_json(provider, f"{FEEDBACK_CHECK}\n\n【已经整理的反馈】\n{had}\n\n【原始对话】\n{text}", timeout)
                 got += _list(more, "missing", ("fact", "check"))
             except QuizError:
                 pass
@@ -120,7 +122,8 @@ async def summarize_group(provider: Any, chart: str, items: list[dict], timeout:
     }
 
 
-async def summarize_all(provider: Any, entries: list[dict], start: int, timeout: int, step: Any = None) -> list[dict]:
+async def summarize_all(provider: Any, entries: list[dict], start: int, timeout: int, step: Any = None,
+                        known: dict[str, list[str]] | None = None) -> list[dict]:
     say = step or (lambda _t: None)
     groups = build_groups(entries, start)
     order = sorted(groups, key=lambda c: (c == NO_CHART, min(int(e.get("t") or 0) for e in groups[c])))
@@ -132,7 +135,7 @@ async def summarize_all(provider: Any, entries: list[dict], start: int, timeout:
         async with sem:
             for attempt in range(2):  # 一张盘失败再来一次，还不行整次总结作废，进度不前移
                 try:
-                    res = await summarize_group(provider, chart, groups[chart], timeout)
+                    res = await summarize_group(provider, chart, groups[chart], timeout, (known or {}).get(chart, []))
                     break
                 except QuizError:
                     if attempt == 1:
@@ -181,15 +184,6 @@ UPDATE_TASK = """用户之前总结过下面这张盘，现在又拿到了命主
 只输出：{"feedback": [{"fact": "", "check": ""}], "mistakes": [{"mine": "", "right": "", "why": ""}], "note": "", "takeaways": [""]}"""
 
 
-def pillars_key(text: str) -> str:
-    """取文字里的四柱，月干时干按五虎遁五鼠遁规整，只比四柱不比乾坤。没有四柱返回空字符串"""
-    gz = GZ_RE.findall(str(text or ""))
-    if len(gz) < 4:
-        return ""
-    norm = normalize_chart(" ".join(gz[:4]) + " 乾造")
-    return " ".join((norm or " ".join(gz[:4])).split()[:4])
-
-
 def _old_summary_text(items: list[dict]) -> str:
     out = []
     for c in items:
@@ -222,10 +216,10 @@ def raw_update(text: str) -> dict:
             "mistakes": [], "takeaways": [], "raw": True}
 
 
-def update_notice(chart: str, up: dict) -> str:
+def update_notice(no: int, up: dict) -> str:
     if up.get("raw"):
-        return (f"kp 总结更新：{chart} 的新反馈已经原样记上了，但模型没分析成功。\n"
+        return (f"kp 总结更新：{no} 号盘的新反馈已经原样记上了，但模型没分析成功。\n"
                 "去 AstrBot 后台 kp 错题本页面的“总结”里看。")
     more = f"，新发现看错 {len(up['mistakes'])} 处" if up["mistakes"] else ""
-    return (f"kp 总结更新好了：{chart} 加了 {len(up['feedback'])} 条命主真实反馈{more}。\n"
+    return (f"kp 总结更新好了：{no} 号盘加了 {len(up['feedback'])} 条命主真实反馈{more}。\n"
             "去 AstrBot 后台 kp 错题本页面的“总结”里看。")

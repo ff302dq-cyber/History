@@ -21,9 +21,8 @@ from .quiz import (
     pick_cards,
 )
 from .study import StudyStore
-from .quizchart import normalize_chart
-from .summary import (build_groups, new_summary, pillars_key, raw_update, summarize_all, summary_notice,
-                      update_chart, update_notice)
+from .study import chart_key
+from .summary import build_groups, new_summary, raw_update, summarize_all, summary_notice, update_chart, update_notice
 
 Notify = Callable[[str], Awaitable[None]]
 GRADE_PARALLEL = 4  # 主观题同时批几道
@@ -339,7 +338,10 @@ class QuizService:
         async def work():
             try:
                 provider = self._provider()
-                charts = await summarize_all(provider, entries, start, self._timeout(), self._step)
+                known = {c: self._known_feedback(c) for c in groups if c}
+                charts = await summarize_all(provider, entries, start, self._timeout(), self._step, known)
+                for c in charts:
+                    c["no"] = self.store.book.number(c["chart"])[0] if c["chart"] else 0
             except Exception as exc:
                 await self._notify(f"kp 总结没成功：{exc}\n记录都还在，下次总结会从同一个地方接着来。")
                 raise
@@ -357,34 +359,11 @@ class QuizService:
         self._start("summary", work)
         return "", info
 
-    def _summarized_charts(self) -> list[tuple[str, str]]:
-        """总结过的盘（四柱, 完整盘），最近总结的在前"""
-        out, seen = [], set()
-        for s in sorted(self.store.summaries(), key=lambda x: -int(x.get("created", 0))):
-            for c in s.get("charts", []):
-                key = pillars_key(c.get("chart", ""))
-                if key and key not in seen:
-                    seen.add(key)
-                    out.append((key, c["chart"]))
-        return out
-
-    def start_update(self, uid: str, text: str) -> str:
-        """kp 更新：给总结过的盘补命主反馈。返回给用户的回复"""
-        text = text.strip()
-        if not text:
-            return "kp 更新：后面要跟上新的反馈，比如“kp 更新 辛巳 庚寅 戊申 壬子 命主说2025年换了工作”。"
-        done = self._summarized_charts()
-        key = pillars_key(text)
-        if not key:
-            if len(done) != 1:
-                return "kp 更新：没看出是哪张盘，带上四柱再发一次，比如“kp 更新 辛巳 庚寅 戊申 壬子 命主说2025年换了工作”。"
-            key = done[0][0]
-        chart = next((c for k, c in done if k == key), "")
-        if not chart:
-            # 这张盘还没总结过：记进学习记录，下次 kp 总结会带上
-            raw = normalize_chart(text) or key
-            self.store.add_log(uid, f"命主真实反馈（kp 更新记下的）：{text}", raw, "记下了，下次总结时并进这张盘。")
-            return f"kp 更新：{raw} 还没总结过，这条反馈先记下了，下次“kp 总结”会把它写进这张盘。"
+    def start_update(self, no: int, text: str) -> str:
+        """kp 编号 更新：这张盘总结过就在后台把反馈并进总结。返回给用户看的一句话；空字符串表示这张盘还没总结过"""
+        chart = self.store.book.chart_of(no)
+        if not chart or not self._chart_items(chart):
+            return ""
 
         async def work():
             async with self._update_lock:
@@ -395,24 +374,27 @@ class QuizService:
                     logger.error(f"[kp] 更新总结失败：{type(exc).__name__}: {exc}")
                     up = raw_update(text)
                 self._save_update(chart, up)  # 存之前重新读一遍，中间别的任务写过也不会被盖掉
-                await self._notify(update_notice(chart, up))
+                await self._notify(update_notice(no, up))
 
         task = asyncio.create_task(work())
         self._bg.add(task)
         task.add_done_callback(self._bg.discard)
-        queued = "，前面还有更新在做，排队中" if self._update_lock.locked() else ""
-        return f"kp 更新：收到，正在把这条反馈并进 {chart} 的总结{queued}，好了小窗通知你。"
+        return f"{no} 号盘的总结在后台更新，写好了小窗通知你。"
+
+    def _known_feedback(self, chart: str) -> list[str]:
+        return [f.get("fact", "") for c in self._chart_items(chart)
+                for f in c.get("feedback", []) + [x for u in c.get("updates", []) for x in u.get("feedback", [])]]
 
     def _chart_items(self, chart: str) -> list[dict]:
-        key = pillars_key(chart)
+        key = chart_key(chart)
         return [c for s in sorted(self.store.summaries(), key=lambda x: int(x.get("created", 0)))
-                for c in s.get("charts", []) if pillars_key(c.get("chart", "")) == key]
+                for c in s.get("charts", []) if c.get("chart") and chart_key(c["chart"]) == key]
 
     def _save_update(self, chart: str, up: dict) -> None:
-        key = pillars_key(chart)
+        key = chart_key(chart)
         for s in sorted(self.store.summaries(), key=lambda x: -int(x.get("created", 0))):
             for c in s.get("charts", []):
-                if pillars_key(c.get("chart", "")) == key:
+                if c.get("chart") and chart_key(c["chart"]) == key:
                     c.setdefault("updates", []).append(up)
                     self.store.add_summary(s)
                     return
@@ -423,7 +405,8 @@ class QuizService:
         for s in self.store.summaries():
             for c in s.get("charts", []):
                 key = c.get("chart") or ""
-                g = by.setdefault(key, {"chart": key, "info": {}, "items": [], "last_t": 0})
+                g = by.setdefault(key, {"chart": key, "no": self.store.book.find_no(key) if key else 0,
+                                        "info": {}, "items": [], "last_t": 0})
                 if c.get("info"):
                     g["info"] = c["info"]
                 item = {k: v for k, v in c.items() if k != "info"}
